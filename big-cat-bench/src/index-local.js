@@ -6,7 +6,9 @@
 //   npm run check-local   (validate the GPU-VM services first)
 //   npm run local
 import 'dotenv/config';
-import { listLights, toolDeclarationsOpenAI, toolHandlers } from './ha.js';
+import {
+  listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers,
+} from './ha.js';
 import { startMic, startCamera } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
@@ -101,14 +103,12 @@ const tools = [...toolDeclarationsOpenAI, faceToolOpenAI];
 
 // ---- system prompt (same text as index.js, plus TTS plain-text rule) ---------
 
-const lights = await listLights();
-console.log(`[ha] ${lights.length} lights known`);
+const entities = await listEntities();
+console.log(`[ha] ${entities.length} controllable entities known`);
 
 const SYSTEM_PROMPT =
   'You are a compact, friendly home assistant robot on a desk. You can see ' +
   'through a webcam and hear through a mic. Keep spoken replies short. ' +
-  'When asked to control a light, call toggle_light with the exact entity_id. ' +
-  'If the request is ambiguous, ask which light. ' +
   'Your face is shown on a display and can morph between personas: call set_face ' +
   'when the conversation topic clearly fits one (see the tool description), and ' +
   'call it with "pepper" to return to normal when the topic passes. Do not ' +
@@ -118,8 +118,7 @@ const SYSTEM_PROMPT =
   'what the user said, your reasoning, or your intentions. Only call tools when ' +
   'the user clearly asks for that action; if they make a filler sound or brief ' +
   'acknowledgment (mm-hmm, okay, yeah), answer with a short word and no tool ' +
-  'calls. Known lights (entity_id, name, state):\n' +
-  lights.map((l) => `- ${l.entity_id} | ${l.name} | ${l.state}`).join('\n');
+  'calls.' + eventPrompt() + ' ' + haPrompt(entities);
 
 // ---- state -------------------------------------------------------------------
 
@@ -386,6 +385,37 @@ async function onSpeechEnd(audioF32, { vadMs }) {
       image_url: { url: `data:image/jpeg;base64,${latestJpeg.toString('base64')}` },
     });
   }
+
+  const reply = await respond(turn, userContent, timings, true);
+  if (turn.ac.signal.aborted) return; // barge-in already reset the face
+
+  if (reply) {
+    console.log(`Bot: ${reply}`);
+    remember(clean, reply);
+  }
+
+  const dur = (a, b) => (a && b ? Math.round(a - b) : '-');
+  console.log(
+    `[latency] vad=${vadMs}ms stt=${dur(timings.sttDone, tSpeechEnd)}ms ` +
+    `llm_first_token=${dur(timings.llmFirstToken, timings.sttDone)}ms ` +
+    `tts_first_audio=${dur(timings.ttsFirstAudio, timings.ttsRequestAt)}ms ` +
+    `total=${dur(timings.ttsFirstAudio, tSpeechEnd)}ms`,
+  );
+  finishTurn(turn);
+}
+
+function remember(userText, reply) {
+  history.push({ role: 'user', content: userText }, { role: 'assistant', content: reply });
+  while (history.length > HISTORY_TURNS * 2) history.splice(0, 2);
+}
+
+/**
+ * One LLM turn: tool hops, then speech. Returns the full reply text.
+ * live=true streams each sentence to TTS as it forms (a person is waiting);
+ * live=false holds the reply until it is complete, so a house event the model
+ * answers with SKIP is never spoken.
+ */
+async function respond(turn, userContent, timings, live) {
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
     ...history,
@@ -397,7 +427,7 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   let fullReply = '';
   const onToken = (tok) => {
     fullReply += tok;
-    for (const s of splitter.push(tok)) speaker.say(s);
+    if (live) for (const s of splitter.push(tok)) speaker.say(s);
   };
 
   try {
@@ -419,28 +449,63 @@ async function onSpeechEnd(audioF32, { vadMs }) {
         messages.push({ role: 'tool', tool_call_id: tc.id || tc.function.name, content: JSON.stringify(out) });
       }
     }
+    if (!live && !isSkip(fullReply)) for (const s of splitter.push(fullReply)) speaker.say(s);
     const rest = splitter.flush();
     if (rest) speaker.say(rest);
   } catch (e) {
     if (!turn.ac.signal.aborted) console.error('[llm]', e.message);
   }
   await speaker.end();
-  if (turn.ac.signal.aborted) return; // barge-in already reset the face
+  return fullReply.trim();
+}
 
-  const reply = fullReply.trim();
-  if (reply) {
+// ---- house events (HA_WATCH) ---------------------------------------------------
+// Watched Home Assistant state changes become turns of their own: the model
+// decides whether to mention the event (or SKIP it) and may act on it with the
+// HA tools. Events never interrupt a conversation — they wait for idle.
+
+const EVENT_MAX_AGE_MS = 120_000;   // an event that waited this long is stale news
+const eventQueue = [];
+
+const isSkip = (reply) => /^\W*skip\W*$/i.test(reply);
+
+function describeEvent(ev) {
+  const time = ev.at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  // event.* entities (doorbells, buttons) carry a timestamp as state; the
+  // interesting part is the event_type attribute.
+  const what = ev.entity_id.startsWith('event.')
+    ? `fired${ev.event_type ? ` (${ev.event_type})` : ''}`
+    : `changed from ${ev.from} to ${ev.to}`;
+  const kind = ev.device_class ? `, ${ev.device_class} sensor` : '';
+  return `${ev.name} (${ev.entity_id}${kind}) ${what} at ${time}`;
+}
+
+function onHouseEvent(ev) {
+  console.log(`[event] ${describeEvent(ev)}`);
+  eventQueue.push(ev);
+  while (eventQueue.length > 8) eventQueue.shift();
+  pumpEvents();
+}
+
+function pumpEvents() {
+  if (shuttingDown || activeTurn || botAudible() || !eventQueue.length) return;
+  const fresh = eventQueue.splice(0).filter((ev) => Date.now() - ev.at.getTime() < EVENT_MAX_AGE_MS);
+  if (fresh.length) handleHouseEvents(fresh).catch((e) => console.error('[event]', e));
+}
+
+async function handleHouseEvents(events) {
+  const turn = { ac: new AbortController() };
+  activeTurn = turn;
+  face.state('thinking');
+  const text = `[House event] ${events.map(describeEvent).join('; ')}`;
+  const reply = await respond(turn, [{ type: 'text', text }], {}, false);
+  if (turn.ac.signal.aborted) return; // someone started talking; they win
+  if (reply && !isSkip(reply)) {
     console.log(`Bot: ${reply}`);
-    history.push({ role: 'user', content: clean }, { role: 'assistant', content: reply });
-    while (history.length > HISTORY_TURNS * 2) history.splice(0, 2);
+    remember(text, reply);       // so "what was that?" has an answer
+  } else {
+    console.log('[event] nothing worth saying');
   }
-
-  const dur = (a, b) => (a && b ? Math.round(a - b) : '-');
-  console.log(
-    `[latency] vad=${vadMs}ms stt=${dur(timings.sttDone, tSpeechEnd)}ms ` +
-    `llm_first_token=${dur(timings.llmFirstToken, timings.sttDone)}ms ` +
-    `tts_first_audio=${dur(timings.ttsFirstAudio, timings.ttsRequestAt)}ms ` +
-    `total=${dur(timings.ttsFirstAudio, tSpeechEnd)}ms`,
-  );
   finishTurn(turn);
 }
 
@@ -468,15 +533,22 @@ const stopMic = MIC_SOURCE === 'face'
 if (MIC_SOURCE === 'face') console.log('[audio] mic comes from the face page (browser AEC) — open it and click once');
 const stopCam = startCamera((jpeg) => { latestJpeg = jpeg; latestJpegAt = Date.now(); }, VIDEO_FPS);
 
+// House events: the subscription pushes into the queue; the timer drains it
+// once the bot is idle and its own audio has faded.
+const stopWatch = watchEvents(onHouseEvent);
+const eventTimer = setInterval(pumpEvents, 2000);
+
 face.state('idle');
 console.log(`[local] brain up — stt=${STT_URL} llm=${LLM_URL} (${LLM_MODEL}) tts=${TTS_URL} (${TTS_API}, ${TTS_VOICE_MODE}:${TTS_VOICE})`);
-console.log('[local] talking. Try: "what do you see?" or "turn off the hall bathroom light".');
+console.log('[local] talking. Try: "what do you see?", "turn off the hall bathroom light" or "how warm is it in here?".');
 
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log('\n[local] shutting down');
   abortTurn();
+  stopWatch();
+  clearInterval(eventTimer);
   vad.close();
   stopMic();
   stopCam();

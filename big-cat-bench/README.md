@@ -1,7 +1,7 @@
 # big-cat-bot — Phase 1 bench
 
-Desk webcam + mic → Gemini Live API → speaker, with one Home Assistant tool
-(`toggle_light`). Proves the whole loop before any Pi hardware arrives.
+Desk webcam + mic → Gemini Live API → speaker, with two Home Assistant tools
+(`control_entity`, `get_state`). Proves the whole loop before any Pi hardware arrives.
 
 ## Prereqs
 
@@ -15,7 +15,7 @@ Desk webcam + mic → Gemini Live API → speaker, with one Home Assistant tool
 ```bash
 npm install
 cp .env.example .env     # fill in GEMINI_API_KEY, HA_URL, HA_TOKEN
-npm run lights           # prints every light.* entity — confirms the token works
+npm run entities         # prints every entity the bot may control — confirms the token works
 npm start
 ```
 
@@ -142,7 +142,42 @@ same tools, same personas. The local brain speaks with your cloned voice
 `deploy/voices/`), and can give personas their own clips via
 `TTS_VOICE_HAL9000=…` etc.
 
-## Adding a tool (Phase 4)
+## Home Assistant tools
+
+`control_entity` acts on a device (on/off/toggle, brightness, thermostat
+setpoint, volume, cover position, play/pause/skip, scenes and scripts) and
+`get_state` reads anything — sensors, weather, people. The bot may only act
+on the domains in `HA_CONTROL_DOMAINS` (default: light, switch, fan, cover,
+climate, media_player, scene, script, input_boolean). Locks and alarm panels
+are left out on purpose — anything the mic overhears can trigger a tool call.
+Every controllable entity is listed in the system prompt with its room, so
+the list is trimmed automatically: device settings (camera overlays, detection
+toggles, speaker EQ switches — Home Assistant's config/diagnostic entities)
+and hidden or disabled entities are dropped. `npm run entities` shows what is
+left; remove more with `HA_CONTROL_EXCLUDE` (wildcards allowed) or by
+narrowing `HA_CONTROL_DOMAINS`, and set `HA_CONTROL_SETTINGS=on` to bring the
+settings back.
+
+## House events (`HA_WATCH`, local brain)
+
+Set `HA_WATCH` to the entities worth hearing about and the local brain
+subscribes to Home Assistant's WebSocket API for their state changes — a door
+opening, motion, a doorbell `event.*` entity firing. Each change becomes a
+turn of its own on the GPU: the model either says one short sentence about it
+or answers `SKIP` and stays silent, and with `HA_WATCH_INSTRUCTIONS` set it
+may also act using the tools above ("if the front door opens after 10pm, turn
+on light.hallway"). Nothing is configured in Home Assistant; the bot connects
+out with the same `HA_TOKEN`.
+
+Events wait for the bot to be idle rather than interrupting a conversation,
+and are dropped if they wait more than two minutes. State changes the bot
+caused itself are ignored, and each entity is rate-limited by
+`HA_WATCH_COOLDOWN_S`, so an instruction cannot loop on its own effect. Watch
+few, meaningful entities: every event costs an LLM turn, and a chatty sensor
+(power, temperature) will keep the bot busy. The Gemini brain (`npm start`)
+does not subscribe to events.
+
+## Adding a tool
 
 Add a declaration to `toolDeclarations` and a matching entry in `toolHandlers`
 in `src/ha.js`. Nothing else changes.

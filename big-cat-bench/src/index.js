@@ -1,11 +1,11 @@
-// Phase 1 bench: desk webcam + mic -> Gemini Live -> speaker, with one HA tool.
+// Phase 1 bench: desk webcam + mic -> Gemini Live -> speaker, with the HA tools.
 //
 //   npm install && cp .env.example .env   (fill in keys)
-//   npm run lights                        (sanity-check HA + see entity ids)
+//   npm run entities                   (sanity-check HA + see entity ids)
 //   npm start                             (headphones, or MIC_SOURCE=face — see README)
 import 'dotenv/config';
 import { GoogleGenAI, Modality, Type } from '@google/genai';
-import { listLights, toolDeclarations, toolHandlers } from './ha.js';
+import { listEntities, haPrompt, toolDeclarations, toolHandlers } from './ha.js';
 import { startMic, startCamera, Player } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 
@@ -81,8 +81,8 @@ let voiceSwitchClose = false; // this close is our own voice switch, not a failu
 // ---- session -----------------------------------------------------------------
 
 async function buildConfig() {
-  const lights = await listLights();
-  console.log(`[ha] ${lights.length} lights known`);
+  const entities = await listEntities();
+  console.log(`[ha] ${entities.length} controllable entities known`);
 
   return {
     responseModalities: [Modality.AUDIO],
@@ -92,13 +92,10 @@ async function buildConfig() {
     systemInstruction:
       'You are a compact, friendly home assistant robot on a desk. You can see ' +
       'through a webcam and hear through a mic. Keep spoken replies short. ' +
-      'When asked to control a light, call toggle_light with the exact entity_id. ' +
-      'If the request is ambiguous, ask which light. ' +
       'Your face is shown on a display and can morph between personas: call set_face ' +
       'when the conversation topic clearly fits one (see the tool description), and ' +
       'call it with "pepper" to return to normal when the topic passes. Do not ' +
-      'announce the face change; just do it. Known lights (entity_id, name, state):\n' +
-      lights.map((l) => `- ${l.entity_id} | ${l.name} | ${l.state}`).join('\n'),
+      'announce the face change; just do it. ' + haPrompt(entities),
     tools: [{ functionDeclarations: [...toolDeclarations, ...faceToolDeclarations] }],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
