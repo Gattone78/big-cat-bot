@@ -15,6 +15,8 @@ import { resamplePcm16 } from './local-util.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FACE_HTML = path.join(__dirname, '..', 'face', 'index.html');
+// A 640-wide JPEG is ~20-60 KB; anything near this is not one of ours.
+const MAX_FRAME_B64 = 1_500_000;
 
 export function startFaceServer(port = Number(process.env.FACE_PORT ?? 8787)) {
   const server = http.createServer(async (req, res) => {
@@ -32,11 +34,15 @@ export function startFaceServer(port = Number(process.env.FACE_PORT ?? 8787)) {
   let micCb = null;      // set via mic(); null = nobody consuming mic audio
   let micWs = null;      // the one page whose mic we listen to
   let micRate = 16000;   // sample rate that page captures at
+  let camCb = null;      // set via camera(); null = nobody consuming frames
+  let camWs = null;      // the one page whose camera we look through
+  let camFps = 1;
 
   wss.on('connection', (ws) => {
     ws.send(JSON.stringify(last)); // late joiners get the current state
     if (lastFace) ws.send(JSON.stringify(lastFace)); // ...and the current face
     ws.send(JSON.stringify({ type: 'mic', enabled: !!micCb }));
+    ws.send(JSON.stringify({ type: 'camera', enabled: !!camCb, fps: camFps }));
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
@@ -52,9 +58,23 @@ export function startFaceServer(port = Number(process.env.FACE_PORT ?? 8787)) {
         micWs = ws;
         micRate = Number(msg.rate) || 16000;
         console.log(`[face] mic uplink from page at ${micRate} Hz (browser AEC)`);
+      } else if (msg.type === 'camera-start') {
+        // same rule as the mic: the last page to announce is the camera
+        if (camWs && camWs !== ws) console.log('[face] camera moved to a newer page');
+        camWs = ws;
+        console.log('[face] camera uplink from page');
+      } else if (msg.type === 'frame') {
+        // a JPEG from the claiming page, base64 in JSON so it cannot be
+        // confused with the binary mic PCM
+        if (!camCb || ws !== camWs || typeof msg.jpeg !== 'string' || msg.jpeg.length > MAX_FRAME_B64) return;
+        const jpeg = Buffer.from(msg.jpeg, 'base64');
+        if (jpeg.length > 3 && jpeg[0] === 0xff && jpeg[1] === 0xd8) camCb(jpeg);
       }
     });
-    ws.on('close', () => { if (ws === micWs) micWs = null; });
+    ws.on('close', () => {
+      if (ws === micWs) micWs = null;
+      if (ws === camWs) camWs = null;
+    });
   });
 
   server.listen(port, () => {
@@ -86,6 +106,15 @@ export function startFaceServer(port = Number(process.env.FACE_PORT ?? 8787)) {
       micCb = onChunk;
       broadcast({ type: 'mic', enabled: true });
       return () => { micCb = null; broadcast({ type: 'mic', enabled: false }); };
+    },
+    /** Use the face page as the camera (VIDEO_SOURCE=face). onFrame gets
+     *  complete JPEG Buffers at about `fps` a second, from whichever device
+     *  has the face open. Returns stop(). */
+    camera: (onFrame, fps = 1) => {
+      camCb = onFrame;
+      camFps = fps;
+      broadcast({ type: 'camera', enabled: true, fps });
+      return () => { camCb = null; broadcast({ type: 'camera', enabled: false, fps }); };
     },
     /** Drop anything the page has queued (interruption). */
     flush: () => broadcast({ type: 'flush' }),
