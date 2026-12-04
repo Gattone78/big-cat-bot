@@ -21,3 +21,7 @@ Start with [`big-cat-bench/README.md`](big-cat-bench/README.md); for the
 self-hosted brain, the full deployment runbook is
 [`deploy/README.md`](deploy/README.md). Audio and images never leave your LAN
 when running the local brain.
+
+Design notes for work that is planned but not built:
+[`PERCEPTION-TRIGGERS.md`](PERCEPTION-TRIGGERS.md) — making the bot react to
+what it sees and hears on its own, and raise events for Home Assistant.
