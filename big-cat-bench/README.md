@@ -56,17 +56,29 @@ browser (full-screen it with F11). States: idle (blinks, glances), listening
 the audio), offline (dim). The bot's words appear as a caption while it speaks.
 
 The face morphs between personas to match the topic — the model picks one with
-the `set_face` tool: `pepper` (default friendly robot), `hal9000` (red camera
+the `set_face` tool: `jasper` (default — a 3D butler robot with glowing eyes, an
+antenna and a bow tie), `pepper` (white humanoid with ring eyes), `hal9000` (red camera
 eye — space/AI), `terminator` (chrome skull — security/action), `r2d2`
 (astromech dome — Star Wars/tinkering). Each persona maps the same states onto
 its own anatomy (HAL's glow breathes, the skull's jaw talks, R2's lights flicker).
 
-The voice follows the face: Leda for pepper, Charon for hal9000, Orus for
+Jasper is drawn with three.js (an npm dependency, served by the face server —
+no internet needed). A browser without WebGL shows `pepper` as the default instead.
+
+The voice follows the face: Leda for jasper and pepper, Charon for hal9000, Orus for
 terminator, Puck for r2d2. The Live API fixes the voice per connection, so a
 face switch quietly reconnects at the end of the turn — session resumption
 carries the conversation across, and the face shows "thinking" for the ~1s gap.
 
-Try `npm run face` first to see it cycle through states and faces without any keys.
+With `VIDEO_SOURCE=face` the eyes follow whoever is in front of the camera.
+The page works this out itself from the frames it already captures: with the
+browser's `FaceDetector` where there is one (the status line then says "eyes
+follow faces"), otherwise by following movement ("eyes follow motion"), which
+loses a person who sits still. Nothing extra is sent anywhere. With the default
+`VIDEO_SOURCE=ffmpeg` the page has no camera and the eyes just wander.
+
+Try `npm run face` first to see it cycle through states and faces without any keys
+(`npm run face -- --camera` also turns on the page camera, to try the eye tracking).
 
 Later this same page runs in Chromium kiosk mode on the Pi's display:
 `chromium --kiosk --noerrdialogs http://brain.lan:8787`

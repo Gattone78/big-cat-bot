@@ -15,6 +15,9 @@ import { resamplePcm16 } from './local-util.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FACE_HTML = path.join(__dirname, '..', 'face', 'index.html');
+// three.js for the default (3D) face, served from the installed package so the
+// face works on a LAN with no internet.
+const THREE_JS = path.join(__dirname, '..', 'node_modules', 'three', 'build', 'three.min.js');
 // A 640-wide JPEG is ~20-60 KB; anything near this is not one of ours.
 const MAX_FRAME_B64 = 1_500_000;
 
@@ -23,6 +26,14 @@ export function startFaceServer(port = Number(process.env.FACE_PORT ?? 8787)) {
     if (req.url === '/' || req.url === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(await readFile(FACE_HTML));
+    } else if (req.url === '/three.min.js') {
+      try {
+        const js = await readFile(THREE_JS);
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'max-age=86400' });
+        res.end(js);
+      } catch {
+        res.writeHead(404).end();   // not installed: the page falls back to the pepper face
+      }
     } else {
       res.writeHead(404).end();
     }
@@ -96,7 +107,7 @@ export function startFaceServer(port = Number(process.env.FACE_PORT ?? 8787)) {
     state: (state) => broadcast({ type: 'state', state }),
     level: (level) => broadcast({ type: 'level', level }),
     caption: (role, text) => broadcast({ type: 'caption', role, text }),
-    /** 'pepper' (default) | 'hal9000' | 'terminator' | 'r2d2' */
+    /** 'jasper' (default) | 'pepper' | 'hal9000' | 'terminator' | 'r2d2' */
     setFace: (name) => broadcast({ type: 'face', face: name }),
     /** Raw 24 kHz s16le PCM; sent as a binary frame, played by the page. */
     audio: (pcm) => send(pcm),

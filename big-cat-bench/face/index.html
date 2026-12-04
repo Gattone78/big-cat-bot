@@ -19,18 +19,19 @@
   }
 
   .head {
-    width: 82vmin; display: grid;
+    width: 82vmin; display: grid; position: relative;
     transform: translate(calc(var(--dx, 0vmin) * 0.5), calc(var(--dy, 0vmin) * 0.5)) scale(var(--breath, 1));
     transition: transform 900ms cubic-bezier(.2,.8,.2,1), filter 600ms ease;
   }
   .offline .head { filter: grayscale(.65) brightness(.45); }
 
-  /* four faces stacked in one cell; data-face on <body> picks the visible one */
+  /* five faces stacked in one cell; data-face on <body> picks the visible one */
   .face {
     grid-area: 1 / 1; width: 100%; height: auto;
     opacity: 0; transform: scale(.72); filter: blur(8px); pointer-events: none;
     transition: opacity 500ms ease, transform 650ms cubic-bezier(.2,.8,.2,1), filter 500ms ease;
   }
+  [data-face="jasper"]     .face.jasper,
   [data-face="pepper"]     .face.pepper,
   [data-face="hal9000"]    .face.hal9000,
   [data-face="terminator"] .face.terminator,
@@ -48,6 +49,10 @@
     transition: transform 70ms linear;
   }
   .glow, .blip { transition: opacity 120ms linear; }
+
+  /* ---- jasper (default) ------------------------------------------------
+     A three.js scene; the canvas takes the same box as the SVG faces. */
+  canvas.face.jasper { aspect-ratio: 400 / 390; }
 
   /* ---- pepper ---------------------------------------------------------- */
   .pepper .ring  { stroke: #59b7ff; opacity: .8; transition: stroke 400ms ease, opacity 400ms ease; }
@@ -108,10 +113,13 @@
   }
 </style>
 </head>
-<body class="offline" data-face="pepper">
+<body class="offline" data-face="jasper">
   <div class="head" id="head">
 
-    <!-- ================= pepper (default) ================= -->
+    <!-- ================= jasper (default) ================= -->
+    <canvas class="face jasper" id="jasper" role="img" aria-label="friendly round butler robot with glowing eyes, an antenna and a bow tie"></canvas>
+
+    <!-- ================= pepper ================= -->
     <svg class="face pepper" viewBox="0 0 400 390" width="400" height="390" xmlns="http://www.w3.org/2000/svg" aria-label="friendly robot face">
       <defs>
         <radialGradient id="pep-head" cx="42%" cy="32%" r="80%">
@@ -323,13 +331,19 @@
   <div class="unlock" id="unlock">click or tap once to turn on sound</div>
   <div class="status" id="status">sound off</div>
 
+<script src="/three.min.js"></script>
 <script>
 (() => {
   const body = document.body;
   const head = document.getElementById('head');
   const caption = document.getElementById('caption');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const FACES = ['pepper', 'hal9000', 'terminator', 'r2d2'];
+  const FACES = ['jasper', 'pepper', 'hal9000', 'terminator', 'r2d2'];
+  const NO_FACE = { setState() {}, setLevel() {}, lookAt() {} };
+  const jasper3d = startJasper(document.getElementById('jasper'), reduced);
+  const jasper = jasper3d || NO_FACE;
+  const DEFAULT_FACE = jasper3d ? 'jasper' : 'pepper';   // no WebGL: fall back to the SVG robot
+  body.dataset.face = DEFAULT_FACE;
 
   let state = 'offline';
   let captionTimer = null;
@@ -343,7 +357,7 @@
   function showStatus() {
     const sound = ctx ? `sound ${ctx.state}` : 'sound off';
     const mic = micWanted || micState !== 'off' ? ` · mic ${micState}` : '';
-    const cam = camWanted || camState !== 'off' ? ` · cam ${camState}` : '';
+    const cam = (camWanted || camState !== 'off' ? ` · cam ${camState}` : '') + (trackKind ? ` · eyes follow ${trackKind}` : '');
     statusEl.textContent = `${sound} · ${receivedSec.toFixed(1)}s received${mic}${cam}`;
   }
 
@@ -499,6 +513,7 @@
       await camVideo.play();
       announceCam();
       camTimer = setInterval(sendFrame, 1000 / camFps);
+      trackTimer = setInterval(track, TRACK_MS);
       camStatus(`on (${CAM_FACING === 'user' ? 'front' : 'rear'})`);
     } catch (e) {
       stopCam();
@@ -519,6 +534,7 @@
 
   function stopCam() {
     clearInterval(camTimer); camTimer = null;
+    clearInterval(trackTimer); trackTimer = null; trackPrev = null; trackKind = '';
     camStream?.getTracks().forEach((t) => t.stop());
     camVideo.srcObject = null;
     camStream = null;
@@ -529,10 +545,94 @@
     if (camStream && ws?.readyState === 1) ws.send(JSON.stringify({ type: 'camera-start' }));
   }
 
+  // ---- eye tracking: the face looks at whoever is in front of the camera ------
+  // Runs on the frames this page already captures (VIDEO_SOURCE=face); nothing
+  // extra leaves the page. Uses the browser's FaceDetector where it exists
+  // (Chrome on Android/ChromeOS/macOS/Windows, some behind a flag); otherwise
+  // it follows movement, taking the top of whatever moved as the head.
+  const TRACK_W = 64, TRACK_H = 48, TRACK_MS = 150;
+  const trackCanvas = document.createElement('canvas');
+  trackCanvas.width = TRACK_W; trackCanvas.height = TRACK_H;
+  const trackCtx = trackCanvas.getContext('2d', { willReadFrequently: true });
+  let trackTimer = null, trackPrev = null, trackBusy = false, trackKind = '';
+  let seenAt = -1e9, gazeHeld = false;
+  let faceDetector = null;
+  try { if ('FaceDetector' in window) faceDetector = new FaceDetector({ fastMode: true, maxDetectedFaces: 4 }); } catch {}
+
+  function lumaOf(rgba) {
+    const out = new Uint8Array(rgba.length / 4);
+    for (let i = 0, j = 0; i < rgba.length; i += 4, j++) out[j] = (rgba[i] * 3 + rgba[i + 1] * 6 + rgba[i + 2]) / 10;
+    return out;
+  }
+
+  /** Where the movement between two luma frames is, as 0..1 image coordinates, or null. */
+  function motionTarget(prev, cur, w, h) {
+    const rows = new Uint16Array(h);
+    let n = 0, sx = 0;
+    for (let i = 0; i < cur.length; i++) {
+      if (Math.abs(cur[i] - prev[i]) > 28) { n++; sx += i % w; rows[(i / w) | 0]++; }
+    }
+    // too little is sensor noise; too much is the exposure or the camera itself moving
+    if (n < cur.length * 0.006 || n > cur.length * 0.5) return null;
+    let acc = 0, y = 0;
+    for (; y < h; y++) { acc += rows[y]; if (acc >= n * 0.2) break; }   // near the top of what moved
+    return { x: (sx / n + .5) / w, y: (y + .5) / h };
+  }
+
+  const gazeFollows = () => state === 'idle' || state === 'listening' || state === 'speaking';
+
+  /** Look at a point in the camera image (0..1, origin top-left). */
+  function lookAt(nx, ny) {
+    // the front camera faces the viewer, so its left is the screen's right
+    const flip = CAM_FACING === 'user' ? -1 : 1;
+    const clamp = (v) => Math.max(-1, Math.min(1, v));
+    const gx = clamp(flip * (nx * 2 - 1) * 1.4), gy = clamp((ny * 2 - 1) * 1.4);
+    seenAt = performance.now();
+    jasper.lookAt(gx, gy);
+    if (gazeFollows()) {   // the other faces steer through --dx/--dy
+      head.style.setProperty('--dx', (gx * 3).toFixed(2) + 'vmin');
+      head.style.setProperty('--dy', (gy * 1.5).toFixed(2) + 'vmin');
+      gazeHeld = true;
+    }
+  }
+
+  async function track() {
+    const w = camVideo.videoWidth, h = camVideo.videoHeight;
+    if (!w || !h || trackBusy) return;
+    trackBusy = true;
+    try {
+      let hit = null, kind = 'motion';
+      if (faceDetector) {
+        try {
+          let best = null;
+          for (const f of await faceDetector.detect(camVideo)) {
+            const b = f.boundingBox;
+            if (!best || b.width * b.height > best.width * best.height) best = b;   // nearest face
+          }
+          if (best) hit = { x: (best.x + best.width / 2) / w, y: (best.y + best.height * .4) / h };
+          kind = 'faces';
+        } catch { faceDetector = null; }   // not supported on this platform after all
+      }
+      if (!faceDetector) {
+        trackCtx.drawImage(camVideo, 0, 0, TRACK_W, TRACK_H);
+        const cur = lumaOf(trackCtx.getImageData(0, 0, TRACK_W, TRACK_H).data);
+        if (trackPrev) hit = motionTarget(trackPrev, cur, TRACK_W, TRACK_H);
+        trackPrev = cur;
+      }
+      if (kind !== trackKind) { trackKind = kind; showStatus(); }
+      if (hit) lookAt(hit.x, hit.y);
+      else if (gazeHeld && performance.now() - seenAt > 3000) {   // nobody there any more: look ahead
+        gazeHeld = false;
+        if (gazeFollows()) { head.style.setProperty('--dx', '0'); head.style.setProperty('--dy', '0'); }
+      }
+    } finally { trackBusy = false; }
+  }
+
   function setState(next) {
     if (next === state) return;
     state = next;
     body.className = next;   // className only; data-face persists across states
+    jasper.setState(next);
     if (next !== 'speaking') {
       head.style.setProperty('--open', '0.8vmin');
       head.style.setProperty('--talk', '0');
@@ -543,11 +643,12 @@
   }
 
   function setFace(name) {
-    body.dataset.face = FACES.includes(name) ? name : 'pepper';
+    body.dataset.face = FACES.includes(name) && (name !== 'jasper' || jasper3d) ? name : DEFAULT_FACE;
   }
 
   function setLevel(level) {
     if (state !== 'speaking') return;
+    jasper.setLevel(level);
     head.style.setProperty('--open', (0.8 + level * 7).toFixed(2) + 'vmin');
     head.style.setProperty('--talk', level.toFixed(3));
   }
@@ -572,7 +673,7 @@
   if (!reduced) {
     (function glanceLoop() {
       setTimeout(() => {
-        if (state === 'idle') {
+        if (state === 'idle' && performance.now() - seenAt > 4000) {
           const dx = (Math.random() - 0.5) * 6, dy = (Math.random() - 0.5) * 3;
           head.style.setProperty('--dx', dx + 'vmin');
           head.style.setProperty('--dy', dy + 'vmin');
@@ -588,6 +689,191 @@
       head.style.setProperty('--breath', (1 + Math.sin(t) * 0.012).toFixed(4));
       requestAnimationFrame(breathe);
     })();
+  }
+
+  // ---- jasper: the default face, a 3D butler bot (three.js) -------------------
+  // Returns null when three.js or WebGL is missing; the page then uses pepper.
+  function startJasper(canvas, calm) {
+    const THREE = window.THREE;
+    let renderer;
+    try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true }); }
+    catch { return null; }
+    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(26, 1, .1, 50);
+    camera.position.set(0, .15, 6.4);
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x1a2430, .75));
+    const key = new THREE.DirectionalLight(0xffffff, .9); key.position.set(2.5, 3, 4); scene.add(key);
+    const rim = new THREE.PointLight(0xffb347, .9, 12); rim.position.set(-3, 1.5, -2.5); scene.add(rim);
+
+    const accent = new THREE.Color('#ffb347'), alertCol = new THREE.Color('#ff5a4d'), cur = new THREE.Color('#ffb347');
+    const glow = new THREE.MeshBasicMaterial({ color: cur });   // eyes, mouth, antenna tip, ear rings share this
+    const shellMat = new THREE.MeshStandardMaterial({ color: 0xf1eee6, roughness: .38, metalness: .08 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x232c35, roughness: .5, metalness: .4 });
+    const visorMat = new THREE.MeshPhysicalMaterial({ color: 0x0b1116, roughness: .12, metalness: .2, clearcoat: 1, clearcoatRoughness: .08 });
+
+    const bot = new THREE.Group(); scene.add(bot);
+    const skull = new THREE.Group(); skull.scale.set(1.08, .95, 1); bot.add(skull);
+    skull.add(new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), shellMat));
+    skull.add(new THREE.Mesh(new THREE.SphereGeometry(1.02, 64, 32, Math.PI / 2 - 1.05, 2.1, .95, 1.25), visorMat));
+
+    // eyes
+    const eyeGeo = new THREE.SphereGeometry(.16, 32, 24);
+    const mkEye = () => { const m = new THREE.Mesh(eyeGeo, glow); skull.add(m); return m; };
+    const eyeL = mkEye(), eyeR = mkEye();
+    function placeEye(e, a, y) {
+      const c = Math.sqrt(Math.max(0, 1 - y * y));
+      e.position.set(Math.sin(a) * c, y, Math.cos(a) * c); e.rotation.set(-Math.asin(y), a, 0, 'YXZ');
+    }
+
+    // mouth: smile arc + speaking ring
+    const mouth = new THREE.Group(); skull.add(mouth);
+    const my = -.3, mc = Math.sqrt(1 - my * my);
+    mouth.position.set(0, my * 1.03, mc * 1.03); mouth.rotation.x = Math.asin(-my);
+    const smile = new THREE.Mesh(new THREE.TorusGeometry(.15, .02, 12, 40, Math.PI * .8), glow);
+    smile.rotation.z = Math.PI + Math.PI * .1; smile.position.y = .08; mouth.add(smile);
+    const talk = new THREE.Mesh(new THREE.TorusGeometry(.1, .02, 12, 40), glow); talk.visible = false; mouth.add(talk);
+
+    // ears
+    const earRings = [];
+    [-1, 1].forEach((s) => {
+      const pod = new THREE.Mesh(new THREE.CylinderGeometry(.24, .27, .16, 40), darkMat);
+      pod.rotation.z = Math.PI / 2; pod.position.set(s * 1.0, 0, 0); skull.add(pod);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(.15, .025, 12, 40), glow);
+      ring.rotation.y = Math.PI / 2; ring.position.set(s * 1.085, 0, 0); skull.add(ring); earRings.push(ring);
+    });
+
+    // antenna
+    const stalk = new THREE.Mesh(new THREE.CylinderGeometry(.018, .03, .42, 12), darkMat);
+    stalk.position.set(.28, 1.08, 0); stalk.rotation.z = -.22; bot.add(stalk);
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(.07, 24, 16), glow); tip.position.set(.33, 1.3, 0); bot.add(tip);
+
+    // collar + bow tie (the butler bit)
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(.5, .1, 16, 48), darkMat);
+    collar.rotation.x = Math.PI / 2; collar.position.y = -1.02; bot.add(collar);
+    const tie = new THREE.Group(); tie.position.set(0, -1.04, .58); bot.add(tie);
+    const tieMat = new THREE.MeshStandardMaterial({ color: 0x1d6f73, roughness: .45 });
+    [-1, 1].forEach((s) => {
+      const c = new THREE.Mesh(new THREE.ConeGeometry(.15, .26, 28), tieMat);
+      c.rotation.z = s * Math.PI / 2; c.position.x = s * .15; c.scale.z = .55; tie.add(c);
+    });
+    tie.add(new THREE.Mesh(new THREE.SphereGeometry(.06, 20, 14), tieMat));
+
+    // thinking orbit
+    const orbit = new THREE.Group(); orbit.position.y = 1.25; bot.add(orbit);
+    for (let i = 0; i < 3; i++) {
+      const d = new THREE.Mesh(new THREE.SphereGeometry(.045, 16, 12), glow);
+      const a = i / 3 * Math.PI * 2; d.position.set(Math.cos(a) * .45, 0, Math.sin(a) * .45); orbit.add(d);
+    }
+
+    // ---- state: targets the frame loop eases toward ----
+    const S = {
+      offline:   { sx: 1,    sy: .1,   tilt: 0,    gy: .04, gx: 0,   head: -.16 },   // eyes shut, head down
+      idle:      { sx: 1,    sy: 1.2,  tilt: 0,    gy: .1,  gx: 0,   head: 0 },
+      listening: { sx: 1.15, sy: 1.4,  tilt: 0,    gy: .12, gx: 0,   head: .12 },
+      thinking:  { sx: .9,   sy: .9,   tilt: .1,   gy: .24, gx: .22, head: -.1 },
+      speaking:  { sx: 1,    sy: 1.15, tilt: 0,    gy: .1,  gx: 0,   head: 0 },
+      happy:     { sx: 1.2,  sy: .5,   tilt: .3,   gy: .16, gx: 0,   head: .08 },
+      alert:     { sx: .8,   sy: 1.6,  tilt: -.12, gy: .12, gx: 0,   head: 0 },
+    };
+    let jstate = 'offline';
+    const p = Object.assign({}, S.offline);
+    let amp = 0, extAmp = 0, extAt = -1e9, blink = 0, nextBlink = 2;
+    const ptr = { x: 0, y: 0 };                      // eased gaze, -1..1, +y is up
+    const pointer = { x: 0, y: 0, at: -1e9 };
+    const seen = { x: 0, y: 0, at: -1e9 };           // someone the camera can see
+    const drift = { x: 0, y: 0, next: 0 };
+
+    addEventListener('pointermove', (e) => {
+      pointer.x = e.clientX / innerWidth * 2 - 1; pointer.y = -(e.clientY / innerHeight * 2 - 1);
+      pointer.at = performance.now();
+    });
+
+    function resize() {
+      // layout size, not getBoundingClientRect: the head and face are transformed
+      const w = Math.max(1, canvas.clientWidth), h = Math.max(1, canvas.clientHeight);
+      renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+    }
+    if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
+    addEventListener('resize', resize); resize();
+
+    const clock = new THREE.Clock();
+    const L = (a, b, k) => a + (b - a) * k;
+    let t = 0, shownAt = -1e9;
+    function frame() {
+      requestAnimationFrame(frame);
+      const dt = Math.min(clock.getDelta(), .05), now = performance.now();
+      if (body.dataset.face === 'jasper') shownAt = now;
+      else if (now - shownAt > 1000) return;         // hidden: don't render
+      if (!calm) t += dt;                            // reduced motion: no bobbing or pulsing
+      const k = 1 - Math.pow(.001, dt), tg = S[jstate], awake = jstate !== 'offline';
+      for (const n in tg) p[n] = L(p[n], tg[n], k);
+
+      // colour
+      cur.lerp(jstate === 'alert' ? alertCol : accent, k);
+      const pulse = jstate === 'alert' ? .75 + .25 * Math.sin(t * 10) : 1;
+      glow.color.copy(cur).multiplyScalar(pulse);
+
+      // blink
+      if (awake && !calm) { nextBlink -= dt; if (nextBlink < 0) { blink = 1; nextBlink = jstate === 'alert' ? 6 : 2 + Math.random() * 3.5; } }
+      blink = Math.max(0, blink - dt * 7);
+      const lid = 1 - Math.sin(Math.min(1, blink) * Math.PI) * .92;
+
+      // where to look: a person the camera sees, else the pointer, else wander
+      let lx = 0, ly = 0;
+      if (jstate === 'idle' || jstate === 'listening' || jstate === 'speaking') {
+        if (now - seen.at < 2500) { lx = seen.x; ly = seen.y; }
+        else if (now - pointer.at < 3000) { lx = pointer.x; ly = pointer.y; }
+        else if (!calm) {
+          if (t > drift.next) { drift.x = (Math.random() - .5) * .9; drift.y = (Math.random() - .5) * .5; drift.next = t + 2 + Math.random() * 3; }
+          lx = drift.x; ly = drift.y;
+        }
+      }
+      ptr.x = L(ptr.x, lx, k * .6); ptr.y = L(ptr.y, ly, k * .6);
+
+      // gaze + eyes
+      let gx = p.gx + ptr.x * .07;
+      const gy = p.gy + ptr.y * .05;
+      if (jstate === 'thinking') gx += Math.sin(t * .9) * .05;
+      placeEye(eyeL, -.36 + gx, gy); placeEye(eyeR, .36 + gx, gy);
+      const bounce = jstate === 'happy' ? 1 + Math.sin(t * 9) * .06 : 1;
+      eyeL.scale.set(p.sx, p.sy * lid * bounce, .3); eyeR.scale.set(p.sx, p.sy * lid * bounce, .3);
+      eyeL.rotation.z = p.tilt; eyeR.rotation.z = -p.tilt;
+
+      // mouth follows the real TTS loudness; closes if levels stop arriving
+      const speaking = jstate === 'speaking';
+      const target = speaking && now - extAt < 250 ? extAmp : 0;
+      amp = L(amp, target, 1 - Math.pow(1e-6, dt));
+      talk.visible = speaking; smile.visible = !speaking;
+      talk.scale.set(1.25 - amp * .35, .12 + amp * 1.05, 1);
+      const sm = jstate === 'happy' ? 1.35 : jstate === 'alert' ? .55 : jstate === 'thinking' || !awake ? .7 : 1;
+      smile.scale.x = L(smile.scale.x, sm, k); smile.scale.y = L(smile.scale.y, jstate === 'alert' ? .25 : sm, k);
+
+      // ears, antenna, orbit
+      const ep = jstate === 'listening' ? 1 + .18 * Math.sin(t * 6) : 1;
+      earRings.forEach((r) => { r.scale.setScalar(L(r.scale.x, ep, .3)); });
+      tip.scale.setScalar(jstate === 'thinking' ? 1 + .35 * Math.sin(t * 8) : jstate === 'alert' ? 1.3 : 1 + .08 * Math.sin(t * 2));
+      orbit.visible = jstate === 'thinking'; orbit.rotation.y = t * 3;
+
+      // body motion
+      bot.position.y = .12 + Math.sin(t * (awake ? 1.4 : .8)) * .05 + (jstate === 'happy' ? Math.abs(Math.sin(t * 4.5)) * .06 : 0);
+      const ry = ptr.x * .35 + (jstate === 'alert' ? Math.sin(t * 24) * .015 : 0);
+      const rx = -ptr.y * .2 - p.head + (speaking ? amp * .04 : 0);
+      bot.rotation.y = L(bot.rotation.y, ry, k * .6); bot.rotation.x = L(bot.rotation.x, rx, k * .6);
+      bot.rotation.z = L(bot.rotation.z, jstate === 'listening' ? .1 : jstate === 'thinking' ? -.07 : 0, k * .6);
+      tie.rotation.z = Math.sin(t * 1.4) * .04;
+
+      renderer.render(scene, camera);
+    }
+    frame();
+
+    return {
+      setState: (name) => { if (S[name]) jstate = name; },
+      setLevel: (v) => { extAmp = Math.max(0, Math.min(1, +v || 0)); extAt = performance.now(); },
+      /** Gaze target, -1..1 on each axis in screen terms (+y is down); fades if not refreshed. */
+      lookAt: (x, y) => { seen.x = x; seen.y = -y; seen.at = performance.now(); },
+    };
   }
 
   // ---- transport ---------------------------------------------------------------

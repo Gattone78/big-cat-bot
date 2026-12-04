@@ -26,28 +26,30 @@ let turnAudioBytes = 0, turnAudioChunks = 0;
 // ---- face persona tool -------------------------------------------------------
 // The model picks the face to match the topic; the page morphs between them.
 
-const FACES = ['pepper', 'hal9000', 'terminator', 'r2d2'];
+const FACES = ['jasper', 'pepper', 'hal9000', 'terminator', 'r2d2'];
 // Voice is fixed per connection in the Live API, so a face switch that changes
 // voice schedules a reconnect at the end of the turn; session resumption keeps
 // the conversation context across it.
 const FACE_VOICES = {
-  pepper: 'Leda',        // youthful, friendly
+  jasper: 'Leda',        // youthful, friendly
+  pepper: 'Leda',
   hal9000: 'Charon',     // calm, even, informative
   terminator: 'Orus',    // firm, heavy
   r2d2: 'Puck',          // upbeat, playful
 };
-let currentFace = 'pepper';
+let currentFace = 'jasper';
 let voiceReconnectPending = false;
 const faceToolDeclarations = [
   {
     name: 'set_face',
     description:
       'Morph the on-screen robot face to fit the current topic or mood. ' +
-      'pepper: the default friendly robot face — everyday chat and home control. ' +
+      'jasper: the default face, a round friendly butler robot with glowing eyes and a bow tie — everyday chat and home control. ' +
+      'pepper: white humanoid robot with ring eyes — robots, robotics, sci-fi helpers. ' +
       'hal9000: calm red camera eye — space, AI, computers, deadpan moments. ' +
       'terminator: chrome skull — security, alarms, threats, action movies. ' +
       'r2d2: astromech dome — Star Wars, gadgets, tinkering, playful moods. ' +
-      'Switch when the topic clearly shifts and return to pepper afterwards.',
+      'Switch when the topic clearly shifts and return to jasper afterwards.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -94,7 +96,7 @@ async function buildConfig() {
       'through a webcam and hear through a mic. Keep spoken replies short. ' +
       'Your face is shown on a display and can morph between personas: call set_face ' +
       'when the conversation topic clearly fits one (see the tool description), and ' +
-      'call it with "pepper" to return to normal when the topic passes. Do not ' +
+      'call it with "jasper" to return to normal when the topic passes. Do not ' +
       'announce the face change; just do it. ' + haPrompt(entities),
     tools: [{ functionDeclarations: [...toolDeclarations, ...faceToolDeclarations] }],
     inputAudioTranscription: {},
