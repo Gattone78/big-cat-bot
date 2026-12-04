@@ -42,6 +42,8 @@ function spawnFfmpeg(args, label) {
   });
   p.stderr.on('data', (d) => process.stderr.write(`[${label}] ${d}`));
   p.on('exit', (code) => console.log(`[${label}] exited (${code})`));
+  // Without this a missing ffmpeg is an unhandled 'error' event and kills the brain.
+  p.on('error', (e) => console.error(`[${label}] cannot start ffmpeg: ${e.message}`));
   return p;
 }
 

@@ -229,6 +229,79 @@ the server also work: `TTS_VOICE_MODE=predefined` and pick a name from
 `curl http://tts.lan/v1/audio/voices`. Only clone voices you have the rights
 to use.
 
+## 8. Run the brain on an always-on host (optional)
+
+Step 6 runs the brain on the workstation, so the bot exists only while that
+machine is on. Moving it to a small container on the hypervisor makes the face
+reachable from any browser on the LAN — a phone, a tablet, a kiosk — at any
+time. The brain is light (Node plus the in-process VAD; no GPU), so 1 core,
+1 GB RAM and 4 GB disk is plenty. It still needs `gpu-vm` up to think and
+speak; while that is off the face loads but stays silent.
+
+There is no camera or sound card on such a host, so the face page is the mic
+and the speaker (`MIC_SOURCE=face`) and the brain runs without eyes
+(`VIDEO_SOURCE=none`). ffmpeg is not needed.
+
+**Create the host** (Proxmox shell; pick a free VMID, address and storage):
+
+```
+pveam update && pveam available --section system | grep debian-12   # note the exact name
+pveam download local <debian-12 template>
+pct create <vmid> local:vztmpl/<debian-12 template> \
+  --hostname big-cat-brain --cores 1 --memory 1024 --swap 512 \
+  --rootfs local-lvm:4 --unprivileged 1 --onboot 1 \
+  --net0 name=eth0,bridge=vmbr0,ip=<address>/24,gw=<gateway>
+pct start <vmid> && pct enter <vmid>
+```
+
+**Install the brain** (inside the container):
+
+```
+apt update && apt install -y curl git ca-certificates
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt install -y nodejs
+useradd --system --create-home --shell /usr/sbin/nologin bigcat
+git clone <this repo's URL> /opt/big-cat-bot
+cd /opt/big-cat-bot/big-cat-bench && npm ci
+cp .env.example .env && chmod 600 .env     # then edit it, see below
+chown -R bigcat: /opt/big-cat-bot
+```
+
+In `.env`, on top of the step 6 values and `HA_URL` / `HA_TOKEN`:
+
+```
+MIC_SOURCE=face
+VIDEO_SOURCE=none
+AUDIO_OUT=face
+```
+
+Use addresses the container can resolve for `STT_URL` / `LLM_URL` / `TTS_URL`
+(`http://<gpu-vm ip>:8000` and so on work everywhere). Check, then start:
+
+```
+sudo -u bigcat npm run check-local         # three [ ok ] lines
+cp /opt/big-cat-bot/deploy/big-cat-brain.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now big-cat-brain
+journalctl -u big-cat-brain -f             # "[local] brain up" = good
+```
+
+**Give it an HTTPS name.** Browsers only hand out the microphone on a secure
+page, so a phone needs `https://`, not `http://<address>:8787`. Point a DNS
+name at the Caddy host and add a site (WebSockets are proxied as-is):
+
+```
+bot.example.com {
+    reverse_proxy <address>:8787
+}
+```
+
+Open that name on the phone and tap once: the tap enables sound and the mic.
+Keep the page in the foreground — mobile browsers suspend audio for
+backgrounded tabs. Anyone who can open the page can talk to the bot and
+operate the house through it, so keep the name LAN-only.
+
+**Updating:** `cd /opt/big-cat-bot && sudo -u bigcat git pull && cd
+big-cat-bench && sudo -u bigcat npm ci && systemctl restart big-cat-brain`.
+
 ---
 
 ## Notes

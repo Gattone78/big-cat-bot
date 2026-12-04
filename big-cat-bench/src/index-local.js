@@ -41,6 +41,9 @@ const VAD_THRESHOLD = Number(process.env.VAD_THRESHOLD ?? 0.5);
 // open speakers work without headphones (the page plays the bot's voice, so
 // its AEC can subtract it).
 const MIC_SOURCE = process.env.MIC_SOURCE ?? 'ffmpeg';
+// 'ffmpeg' captures the OS webcam (media.js); 'none' runs without eyes — for a
+// server host with no camera, where the face page on a phone is mic and speaker.
+const VIDEO_SOURCE = process.env.VIDEO_SOURCE ?? 'ffmpeg';
 // BARGE_IN=off disables interruption entirely: anything the mic hears while a
 // turn is in flight (thinking or speaking, plus the speaker tail) is dropped,
 // so the bot can never cut itself off — but you must wait for idle to talk.
@@ -107,8 +110,12 @@ const entities = await listEntities();
 console.log(`[ha] ${entities.length} controllable entities known`);
 
 const SYSTEM_PROMPT =
-  'You are a compact, friendly home assistant robot on a desk. You can see ' +
-  'through a webcam and hear through a mic. Keep spoken replies short. ' +
+  (VIDEO_SOURCE === 'none'
+    ? 'You are a compact, friendly home assistant robot. You hear through a mic ' +
+      'but have no camera right now; if asked what you see, say so. '
+    : 'You are a compact, friendly home assistant robot on a desk. You can see ' +
+      'through a webcam and hear through a mic. ') +
+  'Keep spoken replies short. ' +
   'Your face is shown on a display and can morph between personas: call set_face ' +
   'when the conversation topic clearly fits one (see the tool description), and ' +
   'call it with "pepper" to return to normal when the topic passes. Do not ' +
@@ -531,7 +538,10 @@ const stopMic = MIC_SOURCE === 'face'
   ? face.mic((chunk) => vad.feed(chunk))
   : startMic((chunk) => vad.feed(chunk));
 if (MIC_SOURCE === 'face') console.log('[audio] mic comes from the face page (browser AEC) — open it and click once');
-const stopCam = startCamera((jpeg) => { latestJpeg = jpeg; latestJpegAt = Date.now(); }, VIDEO_FPS);
+const stopCam = VIDEO_SOURCE === 'none'
+  ? () => {}
+  : startCamera((jpeg) => { latestJpeg = jpeg; latestJpegAt = Date.now(); }, VIDEO_FPS);
+if (VIDEO_SOURCE === 'none') console.log('[video] no camera (VIDEO_SOURCE=none)');
 
 // House events: the subscription pushes into the queue; the timer drains it
 // once the bot is idle and its own audio has faded.

@@ -95,4 +95,6 @@ for (const [name, url, fn] of [
     console.log(`[FAIL] ${name.padEnd(3)} ${String(Math.round(performance.now() - t0)).padStart(5)}ms  ${url}  ${e.message}`);
   }
 }
-process.exit(failed ? 1 : 0);
+// Set the code and let Node exit on its own: process.exit() here races the
+// fetch sockets still closing and trips a libuv assertion on Windows.
+process.exitCode = failed ? 1 : 0;
