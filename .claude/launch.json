@@ -6,6 +6,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "face", "--prefix", "big-cat-bench"],
       "port": 8787
+    },
+    {
+      "name": "face-demo-camera",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "face", "--prefix", "big-cat-bench", "--", "--camera"],
+      "port": 8787
     }
   ]
 }

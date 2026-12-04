@@ -13,8 +13,8 @@ The local pipeline is mic → Silero VAD (in-process) → whisper STT → stream
 LLM with tool calls → per-sentence TTS → browser face, with barge-in
 interruption end to end. Warm voice-to-voice latency lands around a second.
 
-The face morphs between personas to match the conversation topic (Pepper by
-default; HAL 9000, a chrome skull, or an astromech dome when the model decides
+The face morphs between personas to match the conversation topic (Jasper by
+default; Pepper, HAL 9000, a chrome skull, or an astromech dome when the model decides
 the moment calls for it), and the voice follows the face.
 
 Start with [`big-cat-bench/README.md`](big-cat-bench/README.md); for the

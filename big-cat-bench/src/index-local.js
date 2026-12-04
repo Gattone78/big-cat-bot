@@ -72,9 +72,9 @@ const face = startFaceServer();
 
 // Optional per-persona voices via env (e.g. TTS_VOICE_HAL9000=hal.wav);
 // every face falls back to TTS_VOICE.
-const FACES = ['pepper', 'hal9000', 'terminator', 'r2d2'];
+const FACES = ['jasper', 'pepper', 'hal9000', 'terminator', 'r2d2'];
 const voiceFor = (name) => process.env[`TTS_VOICE_${name.toUpperCase()}`] ?? TTS_VOICE;
-let currentVoice = voiceFor('pepper');
+let currentVoice = voiceFor('jasper');
 
 const faceToolOpenAI = {
   type: 'function',
@@ -82,11 +82,12 @@ const faceToolOpenAI = {
     name: 'set_face',
     description:
       'Morph the on-screen robot face (and voice) to fit the current topic or mood. ' +
-      'pepper: the default friendly robot face — everyday chat and home control. ' +
+      'jasper: the default face, a round friendly butler robot with glowing eyes and a bow tie — everyday chat and home control. ' +
+      'pepper: white humanoid robot with ring eyes — robots, robotics, sci-fi helpers. ' +
       'hal9000: calm red camera eye — space, AI, computers, deadpan moments. ' +
       'terminator: chrome skull — security, alarms, threats, action movies. ' +
       'r2d2: astromech dome — Star Wars, gadgets, tinkering, playful moods. ' +
-      'Switch when the topic clearly shifts and return to pepper afterwards.',
+      'Switch when the topic clearly shifts and return to jasper afterwards.',
     parameters: {
       type: 'object',
       properties: { face: { type: 'string', enum: FACES, description: 'Which face to show.' } },
@@ -119,7 +120,7 @@ const SYSTEM_PROMPT =
   'Keep spoken replies short. ' +
   'Your face is shown on a display and can morph between personas: call set_face ' +
   'when the conversation topic clearly fits one (see the tool description), and ' +
-  'call it with "pepper" to return to normal when the topic passes. Do not ' +
+  'call it with "jasper" to return to normal when the topic passes. Do not ' +
   'announce the face change; just do it. ' +
   'Your reply is spoken aloud by a TTS engine: plain conversational text only, ' +
   'no markdown, no emoji, no lists. Speak only the reply itself — never narrate ' +

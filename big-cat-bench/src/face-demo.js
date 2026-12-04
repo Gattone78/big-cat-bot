@@ -1,13 +1,16 @@
 // Preview the face without Gemini or HA: cycles through states with fake audio levels.
 //   npm run face   -> open http://localhost:8787
+//   npm run face -- --camera   also asks the page for its camera, to try the
+//                              eye tracking; the frames are thrown away
 import { startFaceServer } from './face-server.js';
 
 const face = startFaceServer();
+if (process.argv.includes('--camera')) face.camera(() => {}, 1);
 const script = [
   ['idle', 4000], ['listening', 2500], ['thinking', 1500],
   ['speaking', 4000], ['idle', 3000],
 ];
-const faces = ['pepper', 'hal9000', 'terminator', 'r2d2'];
+const faces = ['jasper', 'pepper', 'hal9000', 'terminator', 'r2d2'];
 
 let i = 0;
 (function step() {
