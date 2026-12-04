@@ -1,0 +1,23 @@
+# systemd unit: run the local brain (voice loop + face server) on an always-on
+# host, so the face is reachable from any browser on the LAN at any time.
+# See README §8 for the host setup this assumes.
+#   cp big-cat-brain.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now big-cat-brain
+#   journalctl -u big-cat-brain -f
+[Unit]
+Description=big-cat-bot brain (local voice loop + face server)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=bigcat
+WorkingDirectory=/opt/big-cat-bot/big-cat-bench
+ExecStart=/usr/bin/node src/index-local.js
+# The brain exits if Home Assistant is unreachable at startup (it lists the
+# controllable entities first), so keep retrying until the house is up.
+Restart=always
+RestartSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
