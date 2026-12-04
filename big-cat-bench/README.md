@@ -100,6 +100,29 @@ Two things to know:
 The ffmpeg mic (`MIC_SOURCE=ffmpeg`, the default) is unchanged, and a
 ReSpeaker with hardware AEC remains an alternative for Phase 2.
 
+## Client camera (`VIDEO_SOURCE=face`)
+
+Set `VIDEO_SOURCE=face` in `.env` and the face page becomes the eyes as well:
+it opens the camera of the device it is running on, and sends a 640-wide JPEG
+to the brain `VIDEO_FPS` times a second over the same WebSocket. Together
+with `MIC_SOURCE=face`, the machine running the brain needs no camera, mic,
+speaker or ffmpeg — a phone or tablet with the face open is the whole body.
+Works with both brains.
+
+- **Same secure-context rule as the mic**: `http://localhost:8787` works,
+  another device needs the page over HTTPS. The first tap asks for the mic,
+  then the camera; the status corner shows `cam on (front)`.
+- **Front camera by default**, so the bot sees whoever it is talking to. Open
+  the page with `?camera=rear` to use the one facing away.
+- **One page is the camera** — the most recently connected page that offers
+  one, like the mic. When no page is sending, the bot simply has no recent
+  frame and answers without an image.
+- **The page must stay in the foreground.** Mobile browsers stop the camera
+  and throttle timers for a backgrounded tab or a locked screen.
+
+`VIDEO_SOURCE=none` turns vision off entirely; the default, `ffmpeg`, reads a
+webcam attached to the brain's own machine.
+
 ## Local brain (Phase 1b)
 
 `npm run local` runs the same bot fully locally: mic → Silero VAD (in-process)

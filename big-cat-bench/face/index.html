@@ -343,7 +343,8 @@
   function showStatus() {
     const sound = ctx ? `sound ${ctx.state}` : 'sound off';
     const mic = micWanted || micState !== 'off' ? ` · mic ${micState}` : '';
-    statusEl.textContent = `${sound} · ${receivedSec.toFixed(1)}s received${mic}`;
+    const cam = camWanted || camState !== 'off' ? ` · cam ${camState}` : '';
+    statusEl.textContent = `${sound} · ${receivedSec.toFixed(1)}s received${mic}${cam}`;
   }
 
   function unlockAudio() {
@@ -354,7 +355,19 @@
       unlockEl.classList.add('hidden');
       showStatus();
     }
-    if (micWanted && !micCtx) startMic(); // same gesture doubles as the mic permission prompt
+    startWanted(); // same gesture doubles as the mic / camera permission prompt
+  }
+
+  // Mic first, then camera, one after the other: two overlapping permission
+  // prompts confuse some mobile browsers.
+  let starting = false;
+  async function startWanted() {
+    if (starting) return;
+    starting = true;
+    try {
+      if (micWanted && !micCtx) await startMic();
+      if (camWanted && !camStream) await startCam();
+    } finally { starting = false; }
   }
   ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => addEventListener(ev, unlockAudio, { once: false }));
 
@@ -457,6 +470,65 @@
     if (micCtx && ws?.readyState === 1) ws.send(JSON.stringify({ type: 'mic-start', rate: micCtx.sampleRate }));
   }
 
+  // ---- camera uplink (VIDEO_SOURCE=face): this device's camera is the bot's
+  // eyes. Frames go up as JSON text ({type:'frame'}) so they can never be
+  // mistaken for the binary mic PCM. Same secure-context rule as the mic.
+  // Front camera by default (the bot looks at whoever it is talking to);
+  // add ?camera=rear to the URL to use the one facing away.
+  const CAM_WIDTH = 640;               // matches the ffmpeg camera's scale=640
+  const CAM_FACING = new URLSearchParams(location.search).get('camera') === 'rear' ? 'environment' : 'user';
+  let camWanted = false, camFps = 1;   // the brain asked for the page camera, and how often
+  let camStream = null, camTimer = null, camState = 'off';
+  const camVideo = document.createElement('video');
+  camVideo.muted = true; camVideo.playsInline = true;   // never shown; iOS needs playsInline
+  const camCanvas = document.createElement('canvas');
+
+  function camStatus(s) { camState = s; showStatus(); }
+
+  async function startCam() {
+    if (camStream || !camWanted) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      camStatus('unavailable — open via localhost or https');
+      return;
+    }
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: CAM_FACING, width: { ideal: CAM_WIDTH } },
+      });
+      camVideo.srcObject = camStream;
+      await camVideo.play();
+      announceCam();
+      camTimer = setInterval(sendFrame, 1000 / camFps);
+      camStatus(`on (${CAM_FACING === 'user' ? 'front' : 'rear'})`);
+    } catch (e) {
+      stopCam();
+      camStatus(`error: ${e.name || e.message}`);
+    }
+  }
+
+  function sendFrame() {
+    const w = camVideo.videoWidth, h = camVideo.videoHeight;
+    if (!w || !h || ws?.readyState !== 1) return;
+    const scale = Math.min(1, CAM_WIDTH / w);
+    camCanvas.width = Math.round(w * scale);
+    camCanvas.height = Math.round(h * scale);
+    camCanvas.getContext('2d').drawImage(camVideo, 0, 0, camCanvas.width, camCanvas.height);
+    const jpeg = camCanvas.toDataURL('image/jpeg', 0.6).split(',')[1];
+    if (jpeg) ws.send(JSON.stringify({ type: 'frame', jpeg }));
+  }
+
+  function stopCam() {
+    clearInterval(camTimer); camTimer = null;
+    camStream?.getTracks().forEach((t) => t.stop());
+    camVideo.srcObject = null;
+    camStream = null;
+    camStatus('off');
+  }
+
+  function announceCam() {
+    if (camStream && ws?.readyState === 1) ws.send(JSON.stringify({ type: 'camera-start' }));
+  }
+
   function setState(next) {
     if (next === state) return;
     state = next;
@@ -523,7 +595,7 @@
   function connect() {
     ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => { setState('idle'); announceMic(); }; // reclaim the mic after a reconnect
+    ws.onopen = () => { setState('idle'); announceMic(); announceCam(); }; // reclaim mic + camera after a reconnect
     ws.onclose = () => { setState('offline'); setTimeout(connect, 1500); };
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) { playPcm(ev.data); return; }
@@ -537,8 +609,17 @@
         micWanted = !!msg.enabled;
         if (!micWanted) stopMic();
         else if (micCtx) announceMic();       // already capturing: re-announce on this socket
-        else if (ctx) startMic();             // page already unlocked by a click
+        else if (ctx) startWanted();          // page already unlocked by a click
         else unlockEl.textContent = 'click or tap once to turn on sound + mic';
+        showStatus();
+      }
+      else if (msg.type === 'camera') {
+        camWanted = !!msg.enabled;
+        camFps = Math.max(0.2, Math.min(5, Number(msg.fps) || 1));
+        if (!camWanted) stopCam();
+        else if (camStream) announceCam();    // already capturing: re-announce on this socket
+        else if (ctx) startWanted();          // page already unlocked by a click
+        else unlockEl.textContent = 'click or tap once to turn on sound, mic + camera';
         showStatus();
       }
     };

@@ -214,12 +214,19 @@ const onMicChunk = (chunk) => {
 const stopMic = MIC_SOURCE === 'face' ? face.mic(onMicChunk) : startMic(onMicChunk);
 if (MIC_SOURCE === 'face') console.log('[audio] mic comes from the face page (browser AEC) — open it and click once');
 
-const stopCam = startCamera((jpeg) => {
+// VIDEO_SOURCE=face looks through the camera of whichever device has the face
+// page open; 'none' runs without eyes; the default captures the OS webcam.
+const VIDEO_SOURCE = process.env.VIDEO_SOURCE ?? 'ffmpeg';
+const onFrame = (jpeg) => {
   if (!ready) return;
   session.sendRealtimeInput({
     video: { data: jpeg.toString('base64'), mimeType: 'image/jpeg' },
   });
-}, VIDEO_FPS);
+};
+const stopCam = VIDEO_SOURCE === 'none' ? () => {}
+  : VIDEO_SOURCE === 'face' ? face.camera(onFrame, VIDEO_FPS)
+  : startCamera(onFrame, VIDEO_FPS);
+if (VIDEO_SOURCE === 'face') console.log('[video] camera comes from the face page — open it and click once');
 
 // ---- lifecycle ---------------------------------------------------------------
 

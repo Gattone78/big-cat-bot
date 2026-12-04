@@ -41,8 +41,9 @@ const VAD_THRESHOLD = Number(process.env.VAD_THRESHOLD ?? 0.5);
 // open speakers work without headphones (the page plays the bot's voice, so
 // its AEC can subtract it).
 const MIC_SOURCE = process.env.MIC_SOURCE ?? 'ffmpeg';
-// 'ffmpeg' captures the OS webcam (media.js); 'none' runs without eyes — for a
-// server host with no camera, where the face page on a phone is mic and speaker.
+// 'ffmpeg' captures the OS webcam (media.js); 'face' looks through the camera
+// of whichever device has the face page open (a phone, a tablet), so a server
+// host with no hardware still has eyes; 'none' runs without them.
 const VIDEO_SOURCE = process.env.VIDEO_SOURCE ?? 'ffmpeg';
 // BARGE_IN=off disables interruption entirely: anything the mic hears while a
 // turn is in flight (thinking or speaking, plus the speaker tail) is dropped,
@@ -538,10 +539,12 @@ const stopMic = MIC_SOURCE === 'face'
   ? face.mic((chunk) => vad.feed(chunk))
   : startMic((chunk) => vad.feed(chunk));
 if (MIC_SOURCE === 'face') console.log('[audio] mic comes from the face page (browser AEC) — open it and click once');
-const stopCam = VIDEO_SOURCE === 'none'
-  ? () => {}
-  : startCamera((jpeg) => { latestJpeg = jpeg; latestJpegAt = Date.now(); }, VIDEO_FPS);
+const onFrame = (jpeg) => { latestJpeg = jpeg; latestJpegAt = Date.now(); };
+const stopCam = VIDEO_SOURCE === 'none' ? () => {}
+  : VIDEO_SOURCE === 'face' ? face.camera(onFrame, VIDEO_FPS)
+  : startCamera(onFrame, VIDEO_FPS);
 if (VIDEO_SOURCE === 'none') console.log('[video] no camera (VIDEO_SOURCE=none)');
+if (VIDEO_SOURCE === 'face') console.log('[video] camera comes from the face page — open it and click once');
 
 // House events: the subscription pushes into the queue; the timer drains it
 // once the bot is idle and its own audio has faded.

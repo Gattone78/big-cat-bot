@@ -239,8 +239,9 @@ time. The brain is light (Node plus the in-process VAD; no GPU), so 1 core,
 speak; while that is off the face loads but stays silent.
 
 There is no camera or sound card on such a host, so the face page is the mic
-and the speaker (`MIC_SOURCE=face`) and the brain runs without eyes
-(`VIDEO_SOURCE=none`). ffmpeg is not needed.
+and the speaker (`MIC_SOURCE=face`) and the eyes (`VIDEO_SOURCE=face` — the
+camera of whichever device has the page open; use `none` for no vision).
+ffmpeg is not needed.
 
 **Create the host** (Proxmox shell; pick a free VMID, address and storage):
 
@@ -270,7 +271,7 @@ In `.env`, on top of the step 6 values and `HA_URL` / `HA_TOKEN`:
 
 ```
 MIC_SOURCE=face
-VIDEO_SOURCE=none
+VIDEO_SOURCE=face
 AUDIO_OUT=face
 ```
 
