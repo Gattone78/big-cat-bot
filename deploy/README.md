@@ -262,7 +262,7 @@ apt update && apt install -y curl git ca-certificates
 curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt install -y nodejs
 useradd --system --create-home --shell /usr/sbin/nologin bigcat
 git clone <this repo's URL> /opt/big-cat-bot
-cd /opt/big-cat-bot/big-cat-bench && npm ci
+cd /opt/big-cat-bot/big-cat-bench && ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci
 cp .env.example .env && chmod 600 .env     # then edit it, see below
 chown -R bigcat: /opt/big-cat-bot
 ```
@@ -300,8 +300,13 @@ Keep the page in the foreground — mobile browsers suspend audio for
 backgrounded tabs. Anyone who can open the page can talk to the bot and
 operate the house through it, so keep the name LAN-only.
 
-**Updating:** `cd /opt/big-cat-bot && sudo -u bigcat git pull && cd
-big-cat-bench && sudo -u bigcat npm ci && systemctl restart big-cat-brain`.
+**Updating:** `cd /opt/big-cat-bot && runuser -u bigcat -- git pull && cd
+big-cat-bench && runuser -u bigcat -- env ONNXRUNTIME_NODE_INSTALL_CUDA=skip
+npm ci && systemctl restart big-cat-brain`.
+
+`ONNXRUNTIME_NODE_INSTALL_CUDA=skip` matters: without it `npm ci` unpacks
+onnxruntime's CUDA library, which gets the install killed in a 1 GB container
+and leaves `node_modules` empty. The VAD runs on CPU here anyway.
 
 ---
 
