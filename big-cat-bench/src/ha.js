@@ -251,7 +251,7 @@ export function eventPrompt() {
   return (
     ' A message that starts with [House event] is not a person speaking: it is ' +
     'a sensor change reported by Home Assistant. If it is worth telling the ' +
-    'people in the room, say so in one short sentence. If it is not worth ' +
+    'people in the room, say so in one or two short sentences. If it is not worth ' +
     'mentioning, reply with exactly SKIP and nothing else. Only call tools for ' +
     'a house event when the standing instructions say to.' +
     (extra ? ` Standing instructions for house events: ${extra}` : '')

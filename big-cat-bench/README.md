@@ -203,7 +203,7 @@ settings back.
 Set `HA_WATCH` to the entities worth hearing about and the local brain
 subscribes to Home Assistant's WebSocket API for their state changes — a door
 opening, motion, a doorbell `event.*` entity firing. Each change becomes a
-turn of its own on the GPU: the model either says one short sentence about it
+turn of its own on the GPU: the model either says a sentence or two about it
 or answers `SKIP` and stays silent, and with `HA_WATCH_INSTRUCTIONS` set it
 may also act using the tools above ("if the front door opens after 10pm, turn
 on light.hallway"). Nothing is configured in Home Assistant; the bot connects
