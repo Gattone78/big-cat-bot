@@ -56,11 +56,17 @@ browser (full-screen it with F11). States: idle (blinks, glances), listening
 the audio), offline (dim). The bot's words appear as a caption while it speaks.
 
 The face morphs between personas to match the topic — the model picks one with
-the `set_face` tool: `jasper` (default — a 3D butler robot with glowing eyes, an
-antenna and a bow tie), `pepper` (white humanoid with ring eyes), `hal9000` (red camera
-eye — space/AI), `terminator` (chrome skull — security/action), `r2d2`
-(astromech dome — Star Wars/tinkering). Each persona maps the same states onto
-its own anatomy (HAL's glow breathes, the skull's jaw talks, R2's lights flicker).
+the `set_face` tool: `jasper` (default — a butler robot with glowing eyes, an
+antenna and a bow tie), `pepper` (glossy white humanoid with ring eyes),
+`hal9000` (red lens in a black panel — space/AI), `terminator` (chrome skull —
+security/action), `r2d2` (astromech dome — Star Wars/tinkering). Each persona
+maps the same states onto its own anatomy: HAL's lens breathes and flares with
+the voice, the skull's jaw talks and its eyes scan, the astromech's dome
+swivels to look at you while its lights flicker.
+
+All five are 3D, drawn with three.js (an npm dependency, served by the face
+server — no internet needed) on one canvas. A browser without WebGL falls back
+to flat SVG versions of the four alternates, with `pepper` as the default.
 
 Who Jasper *is* — name, character, how he talks, example exchanges — lives in
 [`persona.md`](persona.md). Both brains read it at startup and put it at the
@@ -71,8 +77,6 @@ He also knows the date and time: the local brain stamps it on every message,
 and the Gemini brain has a `get_time` tool. Set `TZ` in `.env` if the machine's
 time zone is not the house's.
 
-Jasper is drawn with three.js (an npm dependency, served by the face server —
-no internet needed). A browser without WebGL shows `pepper` as the default instead.
 
 The voice follows the face: Leda for jasper and pepper, Charon for hal9000, Orus for
 terminator, Puck for r2d2. The Live API fixes the voice per connection, so a

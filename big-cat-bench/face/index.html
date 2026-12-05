@@ -31,7 +31,6 @@
     opacity: 0; transform: scale(.72); filter: blur(8px); pointer-events: none;
     transition: opacity 500ms ease, transform 650ms cubic-bezier(.2,.8,.2,1), filter 500ms ease;
   }
-  [data-face="jasper"]     .face.jasper,
   [data-face="pepper"]     .face.pepper,
   [data-face="hal9000"]    .face.hal9000,
   [data-face="terminator"] .face.terminator,
@@ -50,9 +49,14 @@
   }
   .glow, .blip { transition: opacity 120ms linear; }
 
-  /* ---- jasper (default) ------------------------------------------------
-     A three.js scene; the canvas takes the same box as the SVG faces. */
-  canvas.face.jasper { aspect-ratio: 400 / 390; }
+  /* ---- the 3D faces --------------------------------------------------------
+     One three.js canvas draws whichever face is current; it takes the same box
+     as the SVG faces. A face change adds .swap for a moment: out, switch, in. */
+  canvas.face.stage {
+    aspect-ratio: 400 / 390; opacity: 1; transform: none; filter: none;
+    transition: opacity 240ms ease, transform 260ms cubic-bezier(.2,.8,.2,1), filter 240ms ease;
+  }
+  canvas.face.stage.swap { opacity: 0; transform: scale(.72); filter: blur(8px); }
 
   /* ---- pepper ---------------------------------------------------------- */
   .pepper .ring  { stroke: #59b7ff; opacity: .8; transition: stroke 400ms ease, opacity 400ms ease; }
@@ -116,8 +120,10 @@
 <body class="offline" data-face="jasper">
   <div class="head" id="head">
 
-    <!-- ================= jasper (default) ================= -->
-    <canvas class="face jasper" id="jasper" role="img" aria-label="friendly round butler robot with glowing eyes, an antenna and a bow tie"></canvas>
+    <!-- ================= the 3D faces (all five, one canvas) ================= -->
+    <canvas class="face stage" id="stage" role="img" aria-label="robot face"></canvas>
+
+    <!-- The SVG faces below are the fallback for browsers without WebGL. -->
 
     <!-- ================= pepper ================= -->
     <svg class="face pepper" viewBox="0 0 400 390" width="400" height="390" xmlns="http://www.w3.org/2000/svg" aria-label="friendly robot face">
@@ -339,10 +345,14 @@
   const caption = document.getElementById('caption');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const FACES = ['jasper', 'pepper', 'hal9000', 'terminator', 'r2d2'];
-  const NO_FACE = { setState() {}, setLevel() {}, lookAt() {} };
-  const jasper3d = startJasper(document.getElementById('jasper'), reduced);
-  const jasper = jasper3d || NO_FACE;
-  const DEFAULT_FACE = jasper3d ? 'jasper' : 'pepper';   // no WebGL: fall back to the SVG robot
+  // With WebGL every face is a 3D scene on the one canvas; without it the flat
+  // SVG faces take over (there is no SVG jasper, so pepper is the default).
+  const stage = document.getElementById('stage');
+  const faces3d = startFaces3D(stage, reduced);
+  const gl = faces3d || { setState() {}, setLevel() {}, lookAt() {}, setFace() {} };
+  if (faces3d) document.querySelectorAll('svg.face').forEach((el) => el.remove());
+  else stage.remove();
+  const DEFAULT_FACE = faces3d ? 'jasper' : 'pepper';
   body.dataset.face = DEFAULT_FACE;
 
   let state = 'offline';
@@ -588,8 +598,8 @@
     const clamp = (v) => Math.max(-1, Math.min(1, v));
     const gx = clamp(flip * (nx * 2 - 1) * 1.4), gy = clamp((ny * 2 - 1) * 1.4);
     seenAt = performance.now();
-    jasper.lookAt(gx, gy);
-    if (gazeFollows()) {   // the other faces steer through --dx/--dy
+    gl.lookAt(gx, gy);
+    if (gazeFollows()) {   // the head nudges, and the SVG faces steer, through --dx/--dy
       head.style.setProperty('--dx', (gx * 3).toFixed(2) + 'vmin');
       head.style.setProperty('--dy', (gy * 1.5).toFixed(2) + 'vmin');
       gazeHeld = true;
@@ -632,7 +642,7 @@
     if (next === state) return;
     state = next;
     body.className = next;   // className only; data-face persists across states
-    jasper.setState(next);
+    gl.setState(next);
     if (next !== 'speaking') {
       head.style.setProperty('--open', '0.8vmin');
       head.style.setProperty('--talk', '0');
@@ -643,12 +653,14 @@
   }
 
   function setFace(name) {
-    body.dataset.face = FACES.includes(name) && (name !== 'jasper' || jasper3d) ? name : DEFAULT_FACE;
+    const face = FACES.includes(name) && (name !== 'jasper' || faces3d) ? name : DEFAULT_FACE;
+    body.dataset.face = face;
+    gl.setFace(face);
   }
 
   function setLevel(level) {
     if (state !== 'speaking') return;
-    jasper.setLevel(level);
+    gl.setLevel(level);
     head.style.setProperty('--open', (0.8 + level * 7).toFixed(2) + 'vmin');
     head.style.setProperty('--talk', level.toFixed(3));
   }
@@ -691,94 +703,590 @@
     })();
   }
 
-  // ---- jasper: the default face, a 3D butler bot (three.js) -------------------
-  // Returns null when three.js or WebGL is missing; the page then uses pepper.
-  function startJasper(canvas, calm) {
+  // ---- the faces: five three.js scenes drawn on one canvas ---------------------
+  // Each builder returns { scene, camera, update(c) }; the frame loop below owns
+  // what they share (state, speech level, blink, gaze) and renders the current
+  // one. Returns null when three.js or WebGL is missing; the page then falls
+  // back to the flat SVG faces.
+  function startFaces3D(canvas, calm) {
     const THREE = window.THREE;
     let renderer;
     try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true }); }
     catch { return null; }
     renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(26, 1, .1, 50);
-    camera.position.set(0, .15, 6.4);
 
-    scene.add(new THREE.HemisphereLight(0xffffff, 0x1a2430, .75));
-    const key = new THREE.DirectionalLight(0xffffff, .9); key.position.set(2.5, 3, 4); scene.add(key);
-    const rim = new THREE.PointLight(0xffb347, .9, 12); rim.position.set(-3, 1.5, -2.5); scene.add(rim);
-
-    const accent = new THREE.Color('#ffb347'), alertCol = new THREE.Color('#ff5a4d'), cur = new THREE.Color('#ffb347');
-    const glow = new THREE.MeshBasicMaterial({ color: cur });   // eyes, mouth, antenna tip, ear rings share this
-    const shellMat = new THREE.MeshStandardMaterial({ color: 0xf1eee6, roughness: .38, metalness: .08 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x232c35, roughness: .5, metalness: .4 });
-    const visorMat = new THREE.MeshPhysicalMaterial({ color: 0x0b1116, roughness: .12, metalness: .2, clearcoat: 1, clearcoatRoughness: .08 });
-
-    const bot = new THREE.Group(); scene.add(bot);
-    const skull = new THREE.Group(); skull.scale.set(1.08, .95, 1); bot.add(skull);
-    skull.add(new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), shellMat));
-    skull.add(new THREE.Mesh(new THREE.SphereGeometry(1.02, 64, 32, Math.PI / 2 - 1.05, 2.1, .95, 1.25), visorMat));
-
-    // eyes
-    const eyeGeo = new THREE.SphereGeometry(.16, 32, 24);
-    const mkEye = () => { const m = new THREE.Mesh(eyeGeo, glow); skull.add(m); return m; };
-    const eyeL = mkEye(), eyeR = mkEye();
-    function placeEye(e, a, y) {
-      const c = Math.sqrt(Math.max(0, 1 - y * y));
-      e.position.set(Math.sin(a) * c, y, Math.cos(a) * c); e.rotation.set(-Math.asin(y), a, 0, 'YXZ');
-    }
-
-    // mouth: smile arc + speaking ring
-    const mouth = new THREE.Group(); skull.add(mouth);
-    const my = -.3, mc = Math.sqrt(1 - my * my);
-    mouth.position.set(0, my * 1.03, mc * 1.03); mouth.rotation.x = Math.asin(-my);
-    const smile = new THREE.Mesh(new THREE.TorusGeometry(.15, .02, 12, 40, Math.PI * .8), glow);
-    smile.rotation.z = Math.PI + Math.PI * .1; smile.position.y = .08; mouth.add(smile);
-    const talk = new THREE.Mesh(new THREE.TorusGeometry(.1, .02, 12, 40), glow); talk.visible = false; mouth.add(talk);
-
-    // ears
-    const earRings = [];
-    [-1, 1].forEach((s) => {
-      const pod = new THREE.Mesh(new THREE.CylinderGeometry(.24, .27, .16, 40), darkMat);
-      pod.rotation.z = Math.PI / 2; pod.position.set(s * 1.0, 0, 0); skull.add(pod);
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(.15, .025, 12, 40), glow);
-      ring.rotation.y = Math.PI / 2; ring.position.set(s * 1.085, 0, 0); skull.add(ring); earRings.push(ring);
-    });
-
-    // antenna
-    const stalk = new THREE.Mesh(new THREE.CylinderGeometry(.018, .03, .42, 12), darkMat);
-    stalk.position.set(.28, 1.08, 0); stalk.rotation.z = -.22; bot.add(stalk);
-    const tip = new THREE.Mesh(new THREE.SphereGeometry(.07, 24, 16), glow); tip.position.set(.33, 1.3, 0); bot.add(tip);
-
-    // collar + bow tie (the butler bit)
-    const collar = new THREE.Mesh(new THREE.TorusGeometry(.5, .1, 16, 48), darkMat);
-    collar.rotation.x = Math.PI / 2; collar.position.y = -1.02; bot.add(collar);
-    const tie = new THREE.Group(); tie.position.set(0, -1.04, .58); bot.add(tie);
-    const tieMat = new THREE.MeshStandardMaterial({ color: 0x1d6f73, roughness: .45 });
-    [-1, 1].forEach((s) => {
-      const c = new THREE.Mesh(new THREE.ConeGeometry(.15, .26, 28), tieMat);
-      c.rotation.z = s * Math.PI / 2; c.position.x = s * .15; c.scale.z = .55; tie.add(c);
-    });
-    tie.add(new THREE.Mesh(new THREE.SphereGeometry(.06, 20, 14), tieMat));
-
-    // thinking orbit
-    const orbit = new THREE.Group(); orbit.position.y = 1.25; bot.add(orbit);
-    for (let i = 0; i < 3; i++) {
-      const d = new THREE.Mesh(new THREE.SphereGeometry(.045, 16, 12), glow);
-      const a = i / 3 * Math.PI * 2; d.position.set(Math.cos(a) * .45, 0, Math.sin(a) * .45); orbit.add(d);
-    }
-
-    // ---- state: targets the frame loop eases toward ----
-    const S = {
-      offline:   { sx: 1,    sy: .1,   tilt: 0,    gy: .04, gx: 0,   head: -.16 },   // eyes shut, head down
-      idle:      { sx: 1,    sy: 1.2,  tilt: 0,    gy: .1,  gx: 0,   head: 0 },
-      listening: { sx: 1.15, sy: 1.4,  tilt: 0,    gy: .12, gx: 0,   head: .12 },
-      thinking:  { sx: .9,   sy: .9,   tilt: .1,   gy: .24, gx: .22, head: -.1 },
-      speaking:  { sx: 1,    sy: 1.15, tilt: 0,    gy: .1,  gx: 0,   head: 0 },
-      happy:     { sx: 1.2,  sy: .5,   tilt: .3,   gy: .16, gx: 0,   head: .08 },
-      alert:     { sx: .8,   sy: 1.6,  tilt: -.12, gy: .12, gx: 0,   head: 0 },
+    const L = (a, b, k) => a + (b - a) * k;
+    const AQUA = new THREE.Color('#8fdcd2');
+    const mesh = (geo, mat, parent, x = 0, y = 0, z = 0) => {
+      const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); if (parent) parent.add(m); return m;
     };
-    let jstate = 'offline';
-    const p = Object.assign({}, S.offline);
+    const stdCamera = (y = .15, z = 6.4) => {
+      const cam = new THREE.PerspectiveCamera(26, 1, .1, 50); cam.position.set(0, y, z); return cam;
+    };
+    /** A soft round glow: an additive sprite with a radial-gradient texture. */
+    const glowTex = (() => {
+      const c = document.createElement('canvas'); c.width = c.height = 128;
+      const g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+      r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(.25, 'rgba(255,255,255,.55)');
+      r.addColorStop(.6, 'rgba(255,255,255,.12)'); r.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = r; g.fillRect(0, 0, 128, 128);
+      return new THREE.CanvasTexture(c);
+    })();
+    const halo = (color, size, parent, x = 0, y = 0, z = 0) => {
+      const s = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTex, color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true,
+      }));
+      s.scale.set(size, size, 1); s.position.set(x, y, z); parent.add(s); return s;
+    };
+
+    // Studio reflections for the metal and glass faces: a dark room with a few
+    // soft boxes, prefiltered once. Jasper's scene does not use it.
+    const env = (() => {
+      const room = new THREE.Scene();
+      const shell = new THREE.SphereGeometry(10, 32, 16), cols = [];
+      const top = new THREE.Color('#5d6c82'), mid = new THREE.Color('#161d28'), low = new THREE.Color('#04060a'), tmp = new THREE.Color();
+      for (let i = 0; i < shell.attributes.position.count; i++) {
+        const y = shell.attributes.position.getY(i) / 10;
+        tmp.copy(y > 0 ? mid : low).lerp(y > 0 ? top : mid, y > 0 ? y : 1 + y); cols.push(tmp.r, tmp.g, tmp.b);
+      }
+      shell.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+      room.add(new THREE.Mesh(shell, new THREE.MeshBasicMaterial({ side: THREE.BackSide, vertexColors: true })));
+      const box = (col, k, w, h, x, y, z) => {
+        const m = mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(col).multiplyScalar(k), side: THREE.DoubleSide }), room, x, y, z);
+        m.lookAt(0, 0, 0);
+      };
+      box('#ffffff', 5, 7, 4, -4, 6, 6);      // key soft box, up and to the left
+      box('#cfe0ff', 3, 2, 8, 8, 1, 3);       // cool strip on the right
+      box('#ffb070', 2.2, 5, 2, -7, -2, -4);  // warm kicker behind
+      box('#ffffff', 1.5, 9, 1.2, 0, -4, 8);  // low front fill line
+      box('#8fa3c0', .9, 10, 6, 1, 1.5, 9.5); // broad dim fill behind the camera
+      box('#ffffff', 4, 1, 6, 3, 8, -1);      // overhead strips, for streaks on a crown
+      box('#ffffff', 3, .8, 6, -1, 8.5, -3);
+      const pm = new THREE.PMREMGenerator(renderer);
+      const tex = pm.fromScene(room, .02).texture; pm.dispose();
+      return tex;
+    })();
+
+    // ---- jasper: the default face, a round butler bot --------------------------
+    function buildJasper() {
+      const scene = new THREE.Scene(), camera = stdCamera();
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x1a2430, .75));
+      const key = new THREE.DirectionalLight(0xffffff, .9); key.position.set(2.5, 3, 4); scene.add(key);
+      const rim = new THREE.PointLight(0xffb347, .9, 12); rim.position.set(-3, 1.5, -2.5); scene.add(rim);
+
+      const accent = new THREE.Color('#ffb347'), alertCol = new THREE.Color('#ff5a4d'), cur = new THREE.Color('#ffb347');
+      const glow = new THREE.MeshBasicMaterial({ color: cur });   // eyes, mouth, antenna tip, ear rings share this
+      const shellMat = new THREE.MeshStandardMaterial({ color: 0xf1eee6, roughness: .38, metalness: .08 });
+      const darkMat = new THREE.MeshStandardMaterial({ color: 0x232c35, roughness: .5, metalness: .4 });
+      const visorMat = new THREE.MeshPhysicalMaterial({ color: 0x0b1116, roughness: .12, metalness: .2, clearcoat: 1, clearcoatRoughness: .08 });
+
+      const bot = new THREE.Group(); scene.add(bot);
+      const skull = new THREE.Group(); skull.scale.set(1.08, .95, 1); bot.add(skull);
+      skull.add(new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), shellMat));
+      skull.add(new THREE.Mesh(new THREE.SphereGeometry(1.02, 64, 32, Math.PI / 2 - 1.05, 2.1, .95, 1.25), visorMat));
+
+      // eyes
+      const eyeGeo = new THREE.SphereGeometry(.16, 32, 24);
+      const mkEye = () => { const m = new THREE.Mesh(eyeGeo, glow); skull.add(m); return m; };
+      const eyeL = mkEye(), eyeR = mkEye();
+      function placeEye(e, a, y) {
+        const c = Math.sqrt(Math.max(0, 1 - y * y));
+        e.position.set(Math.sin(a) * c, y, Math.cos(a) * c); e.rotation.set(-Math.asin(y), a, 0, 'YXZ');
+      }
+
+      // mouth: smile arc + speaking ring
+      const mouth = new THREE.Group(); skull.add(mouth);
+      const my = -.3, mc = Math.sqrt(1 - my * my);
+      mouth.position.set(0, my * 1.03, mc * 1.03); mouth.rotation.x = Math.asin(-my);
+      const smile = new THREE.Mesh(new THREE.TorusGeometry(.15, .02, 12, 40, Math.PI * .8), glow);
+      smile.rotation.z = Math.PI + Math.PI * .1; smile.position.y = .08; mouth.add(smile);
+      const talk = new THREE.Mesh(new THREE.TorusGeometry(.1, .02, 12, 40), glow); talk.visible = false; mouth.add(talk);
+
+      // ears
+      const earRings = [];
+      [-1, 1].forEach((s) => {
+        const pod = new THREE.Mesh(new THREE.CylinderGeometry(.24, .27, .16, 40), darkMat);
+        pod.rotation.z = Math.PI / 2; pod.position.set(s * 1.0, 0, 0); skull.add(pod);
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(.15, .025, 12, 40), glow);
+        ring.rotation.y = Math.PI / 2; ring.position.set(s * 1.085, 0, 0); skull.add(ring); earRings.push(ring);
+      });
+
+      // antenna
+      const stalk = new THREE.Mesh(new THREE.CylinderGeometry(.018, .03, .42, 12), darkMat);
+      stalk.position.set(.28, 1.08, 0); stalk.rotation.z = -.22; bot.add(stalk);
+      const tip = new THREE.Mesh(new THREE.SphereGeometry(.07, 24, 16), glow); tip.position.set(.33, 1.3, 0); bot.add(tip);
+
+      // collar + bow tie (the butler bit)
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(.5, .1, 16, 48), darkMat);
+      collar.rotation.x = Math.PI / 2; collar.position.y = -1.02; bot.add(collar);
+      const tie = new THREE.Group(); tie.position.set(0, -1.04, .58); bot.add(tie);
+      const tieMat = new THREE.MeshStandardMaterial({ color: 0x1d6f73, roughness: .45 });
+      [-1, 1].forEach((s) => {
+        const c = new THREE.Mesh(new THREE.ConeGeometry(.15, .26, 28), tieMat);
+        c.rotation.z = s * Math.PI / 2; c.position.x = s * .15; c.scale.z = .55; tie.add(c);
+      });
+      tie.add(new THREE.Mesh(new THREE.SphereGeometry(.06, 20, 14), tieMat));
+
+      // thinking orbit
+      const orbit = new THREE.Group(); orbit.position.y = 1.25; bot.add(orbit);
+      for (let i = 0; i < 3; i++) {
+        const d = new THREE.Mesh(new THREE.SphereGeometry(.045, 16, 12), glow);
+        const a = i / 3 * Math.PI * 2; d.position.set(Math.cos(a) * .45, 0, Math.sin(a) * .45); orbit.add(d);
+      }
+
+      // per-state targets the update eases toward
+      const S = {
+        offline:   { sx: 1,    sy: .1,   tilt: 0,    gy: .04, gx: 0,   head: -.16 },   // eyes shut, head down
+        idle:      { sx: 1,    sy: 1.2,  tilt: 0,    gy: .1,  gx: 0,   head: 0 },
+        listening: { sx: 1.15, sy: 1.4,  tilt: 0,    gy: .12, gx: 0,   head: .12 },
+        thinking:  { sx: .9,   sy: .9,   tilt: .1,   gy: .24, gx: .22, head: -.1 },
+        speaking:  { sx: 1,    sy: 1.15, tilt: 0,    gy: .1,  gx: 0,   head: 0 },
+      };
+      const p = Object.assign({}, S.offline);
+
+      function update(c) {
+        const { t, k, state, awake, speaking, amp, lid } = c, tg = S[state];
+        for (const n in tg) p[n] = L(p[n], tg[n], k);
+        cur.lerp(accent, k); glow.color.copy(cur);
+
+        // gaze + eyes
+        let gx = p.gx + c.px * .07;
+        const gy = p.gy + c.py * .05;
+        if (state === 'thinking') gx += Math.sin(t * .9) * .05;
+        placeEye(eyeL, -.36 + gx, gy); placeEye(eyeR, .36 + gx, gy);
+        eyeL.scale.set(p.sx, p.sy * lid, .3); eyeR.scale.set(p.sx, p.sy * lid, .3);
+        eyeL.rotation.z = p.tilt; eyeR.rotation.z = -p.tilt;
+
+        // mouth follows the real TTS loudness
+        talk.visible = speaking; smile.visible = !speaking;
+        talk.scale.set(1.25 - amp * .35, .12 + amp * 1.05, 1);
+        const sm = state === 'thinking' || !awake ? .7 : 1;
+        smile.scale.x = L(smile.scale.x, sm, k); smile.scale.y = L(smile.scale.y, sm, k);
+
+        // ears, antenna, orbit
+        const ep = state === 'listening' ? 1 + .18 * Math.sin(t * 6) : 1;
+        earRings.forEach((r) => { r.scale.setScalar(L(r.scale.x, ep, .3)); });
+        tip.scale.setScalar(state === 'thinking' ? 1 + .35 * Math.sin(t * 8) : 1 + .08 * Math.sin(t * 2));
+        orbit.visible = state === 'thinking'; orbit.rotation.y = t * 3;
+
+        // body motion
+        bot.position.y = .12 + Math.sin(t * (awake ? 1.4 : .8)) * .05;
+        const rx = -c.py * .2 - p.head + (speaking ? amp * .04 : 0);
+        bot.rotation.y = L(bot.rotation.y, c.px * .35, k * .6); bot.rotation.x = L(bot.rotation.x, rx, k * .6);
+        bot.rotation.z = L(bot.rotation.z, state === 'listening' ? .1 : state === 'thinking' ? -.07 : 0, k * .6);
+        tie.rotation.z = Math.sin(t * 1.4) * .04;
+      }
+      return { scene, camera, update };
+    }
+
+    // ---- pepper: glossy white humanoid with ring eyes -------------------------
+    function buildPepper() {
+      const scene = new THREE.Scene(), camera = stdCamera(.05, 6.6);
+      scene.environment = env;
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x232b3a, .55));
+      const key = new THREE.DirectionalLight(0xffffff, .65); key.position.set(-2.5, 3, 4); scene.add(key);
+      const rim = new THREE.PointLight(0x59b7ff, .8, 12); rim.position.set(3, 1, -2.5); scene.add(rim);
+
+      const BLUE = new THREE.Color('#59b7ff'), cur = BLUE.clone();
+      const ringMat = new THREE.MeshBasicMaterial({ color: cur });
+      const white = new THREE.MeshPhysicalMaterial({ color: 0xf4f5f7, roughness: .22, metalness: 0, clearcoat: 1, clearcoatRoughness: .1, envMapIntensity: .55 });
+      const grey = new THREE.MeshStandardMaterial({ color: 0x2a3038, roughness: .45, metalness: .5, envMapIntensity: .5 });
+      const glass = new THREE.MeshPhysicalMaterial({ color: 0x05080c, roughness: .08, metalness: .3, clearcoat: 1, clearcoatRoughness: .05, envMapIntensity: 1 });
+      const black = new THREE.MeshBasicMaterial({ color: 0x020304 });
+
+      const bot = new THREE.Group(); scene.add(bot);
+      const head = new THREE.Group(); bot.add(head);
+      // an egg: wide at the temples, narrowing to a small chin
+      const shell = new THREE.SphereGeometry(1, 72, 72), pos = shell.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const y = pos.getY(i), w = y < 0 ? 1 - .2 * y * y : 1;
+        pos.setXYZ(i, pos.getX(i) * 1.02 * w, y * 1.06, pos.getZ(i) * (y < 0 ? 1 - .1 * y * y : 1));
+      }
+      shell.computeVertexNormals();
+      mesh(shell, white, head);
+      // head-top seam
+      const seam = mesh(new THREE.TorusGeometry(.93, .012, 8, 80), grey, head, 0, .42, 0); seam.rotation.x = Math.PI / 2;
+
+      // eyes: dark glass discs with a glowing ring iris and a pupil
+      const eyes = [-1, 1].map((s) => {
+        const a = s * .42, y = .06, c = Math.sqrt(1 - y * y);
+        const g = new THREE.Group();
+        g.position.set(Math.sin(a) * c * 1.0, y * 1.06, Math.cos(a) * c * .985); g.rotation.set(-y * .5, a * .8, 0, 'YXZ');
+        head.add(g);
+        const lidded = new THREE.Group(); g.add(lidded);
+        const disc = mesh(new THREE.SphereGeometry(.27, 40, 24), glass, lidded); disc.scale.z = .22;
+        const look = new THREE.Group(); lidded.add(look);
+        mesh(new THREE.TorusGeometry(.165, .028, 14, 56), ringMat, look, 0, 0, .05);
+        mesh(new THREE.TorusGeometry(.095, .012, 10, 48), ringMat, look, 0, 0, .058);
+        mesh(new THREE.CircleGeometry(.06, 28), black, look, 0, 0, .062);
+        mesh(new THREE.CircleGeometry(.018, 12), new THREE.MeshBasicMaterial({ color: 0xffffff }), look, -.05, .06, .066);
+        const glowS = halo(cur, .8, look, 0, 0, .08); glowS.material.opacity = .22;
+        return { lidded, look, glowS };
+      });
+
+      // mouth: a small dark slot that opens and lights with speech
+      const mouthMat = new THREE.MeshBasicMaterial({ color: 0x06090d });
+      const mouth = mesh(new THREE.SphereGeometry(.1, 28, 16), mouthMat, head, 0, -.5, .862); mouth.scale.set(1.5, .3, .25);
+      mouth.rotation.x = .38;
+
+      // ear speakers
+      const ears = [-1, 1].map((s) => {
+        const pod = mesh(new THREE.CylinderGeometry(.2, .23, .14, 40), grey, head, s * 1.0, -.02, -.02); pod.rotation.z = Math.PI / 2;
+        const ring = mesh(new THREE.TorusGeometry(.12, .018, 10, 40), ringMat, head, s * 1.075, -.02, -.02); ring.rotation.y = Math.PI / 2;
+        return ring;
+      });
+
+      // neck and shoulders
+      mesh(new THREE.CylinderGeometry(.26, .32, .5, 32), grey, bot, 0, -1.2, -.05);
+      const collar = mesh(new THREE.SphereGeometry(1, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2), white, bot, 0, -1.72, -.05);
+      collar.scale.set(.95, .38, .7);
+
+      let open = 1, dim = 1;
+      function update(c) {
+        const { t, k, state, awake, speaking, amp } = c;
+        cur.lerp(state === 'listening' ? AQUA : BLUE, k);
+        const pulse = state === 'thinking' ? .55 + .45 * Math.sin(t * 6) : 1;
+        dim = L(dim, awake ? 1 : .08, k);
+        ringMat.color.copy(cur).multiplyScalar(pulse * dim);
+        open = L(open, state === 'thinking' ? .6 : state === 'listening' ? 1.08 : 1, k);
+        eyes.forEach((e) => {
+          e.lidded.scale.y = Math.max(.06, open * c.lid * (awake ? 1 : .15));
+          e.look.position.set(c.px * .05 + (state === 'thinking' ? .04 : 0), c.py * .04 + (state === 'thinking' ? .04 : 0), 0);
+          e.glowS.material.color.copy(ringMat.color);
+        });
+        mouth.scale.y = .3 + (speaking ? amp * .55 : 0);
+        mouthMat.color.setRGB(.02, .035, .05).lerp(cur, speaking ? amp * .55 : 0);
+        const ep = state === 'listening' ? 1 + .16 * Math.sin(t * 6) : 1;
+        ears.forEach((r) => r.scale.setScalar(L(r.scale.x, ep, .3)));
+
+        bot.position.y = .22 + Math.sin(t * 1.3) * .035;
+        head.rotation.y = L(head.rotation.y, c.px * .38, k * .6);
+        head.rotation.x = L(head.rotation.x, -c.py * .2 + (state === 'listening' ? -.08 : !awake ? .2 : 0) + (speaking ? amp * .03 : 0), k * .6);
+        head.rotation.z = L(head.rotation.z, state === 'listening' ? .12 : state === 'thinking' ? -.1 : 0, k * .6);
+      }
+      return { scene, camera, update };
+    }
+
+    // ---- hal9000: a red lens in a black panel ---------------------------------
+    function buildHal() {
+      const scene = new THREE.Scene(), camera = stdCamera(0, 6.9);
+      scene.environment = env;
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x10141c, .35));
+      const key = new THREE.DirectionalLight(0xffffff, .5); key.position.set(-2, 3, 5); scene.add(key);
+      const redLight = new THREE.PointLight(0xff2a12, 1, 4, 2); redLight.position.set(0, .55, .7); scene.add(redLight);
+
+      const alu = new THREE.MeshStandardMaterial({ color: 0xb4bac2, roughness: .32, metalness: 1, envMapIntensity: .9 });
+      const chrome = new THREE.MeshStandardMaterial({ color: 0xdfe3e8, roughness: .1, metalness: 1, envMapIntensity: 1.2 });
+      const panelMat = new THREE.MeshPhysicalMaterial({ color: 0x07080a, roughness: .35, metalness: .3, clearcoat: .6, clearcoatRoughness: .25, envMapIntensity: .5 });
+      const darkMetal = new THREE.MeshStandardMaterial({ color: 0x15171b, roughness: .4, metalness: .9, envMapIntensity: .6 });
+
+      const unit = new THREE.Group(); scene.add(unit);
+      mesh(new THREE.BoxGeometry(1.66, 3.1, .16), alu, unit, 0, 0, -.06);          // aluminium surround
+      mesh(new THREE.BoxGeometry(1.5, 2.94, .16), panelMat, unit, 0, 0, 0);         // black face plate
+      // name plate: a blue tile beside a black one, no lettering
+      mesh(new THREE.BoxGeometry(.34, .14, .02), new THREE.MeshStandardMaterial({ color: 0x1f63d6, roughness: .35, metalness: .2 }), unit, -.2, 1.27, .085);
+      mesh(new THREE.BoxGeometry(.34, .14, .02), alu, unit, .2, 1.27, .085);
+
+      // the lens
+      const eye = new THREE.Group(); eye.position.set(0, .45, .08); unit.add(eye);
+      mesh(new THREE.TorusGeometry(.6, .075, 24, 96), chrome, eye);                 // outer bezel
+      mesh(new THREE.TorusGeometry(.5, .035, 16, 96), darkMetal, eye, 0, 0, .02);
+      const well = mesh(new THREE.CylinderGeometry(.5, .5, .04, 64), new THREE.MeshBasicMaterial({ color: 0x030303 }), eye, 0, 0, -.02);
+      well.rotation.x = Math.PI / 2;
+      const irisTex = (() => {
+        const c = document.createElement('canvas'); c.width = c.height = 256;
+        const g = c.getContext('2d'), r = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+        [[0, '#fff8d0'], [.05, '#ffe066'], [.11, '#ff9a2a'], [.2, '#ff3a14'], [.34, '#c40d06'], [.55, '#5e0403'], [.8, '#190000'], [1, '#000']]
+          .forEach(([o, col]) => r.addColorStop(o, col));
+        g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+        return new THREE.CanvasTexture(c);
+      })();
+      const irisMat = new THREE.MeshBasicMaterial({ map: irisTex });
+      const iris = mesh(new THREE.CircleGeometry(.47, 64), irisMat, eye, 0, 0, .012);
+      const ringsMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: .45 });
+      mesh(new THREE.RingGeometry(.3, .315, 64), ringsMat, eye, 0, 0, .016);       // lens element edges
+      mesh(new THREE.RingGeometry(.17, .18, 64), ringsMat, eye, 0, 0, .016);
+      const bloom = halo(0xff2a10, 2.6, eye, 0, 0, .2);
+      // the glass: a shallow dome that catches the room
+      const dome = mesh(new THREE.SphereGeometry(.62, 64, 24, 0, Math.PI * 2, 0, .92),
+        new THREE.MeshPhysicalMaterial({ color: 0x000000, roughness: .02, metalness: 0, clearcoat: 1, clearcoatRoughness: .02, transparent: true, opacity: .32, envMapIntensity: 1.6, depthWrite: false }),
+        eye, 0, 0, -.3);
+      dome.rotation.x = Math.PI / 2; dome.scale.set(1, .72, 1);
+
+      // speaker grille
+      const grille = new THREE.Group(); grille.position.set(0, -.93, .08); unit.add(grille);
+      mesh(new THREE.BoxGeometry(1.2, .82, .03), darkMetal, grille, 0, 0, -.005);
+      for (let i = 0; i < 11; i++) {
+        const slat = mesh(new THREE.BoxGeometry(1.1, .03, .05), alu, grille, 0, -.35 + i * .07, .02); slat.rotation.x = .5;
+      }
+
+      let glow = .1;
+      function update(c) {
+        const { t, k, state, amp } = c;
+        const target = state === 'offline' ? .04
+          : state === 'listening' ? 1
+          : state === 'thinking' ? .55 + .4 * Math.sin(t * 6.5)
+          : state === 'speaking' ? .45 + amp * .75
+          : .62 + .14 * Math.sin(t * 1.5);
+        glow = L(glow, target, state === 'speaking' || state === 'thinking' ? .5 : k);
+        irisMat.color.setScalar(.25 + glow * .95);
+        iris.scale.setScalar(.9 + glow * .1);
+        bloom.material.opacity = glow * .5; bloom.scale.setScalar(1.9 + glow * 1.1);
+        redLight.intensity = glow * 1.6;
+        // it cannot turn its head; the whole unit leans a little toward you
+        unit.rotation.y = L(unit.rotation.y, c.px * .3 + (state === 'thinking' ? Math.sin(t * .8) * .05 : 0), k * .5);
+        unit.rotation.x = L(unit.rotation.x, -c.py * .16, k * .5);
+        unit.position.y = Math.sin(t * .9) * .015;
+      }
+      return { scene, camera, update };
+    }
+
+    // ---- terminator: a chrome skull --------------------------------------------
+    function buildSkull() {
+      const scene = new THREE.Scene(), camera = stdCamera(-.12, 6.9);
+      scene.environment = env;
+      scene.add(new THREE.HemisphereLight(0xdfe8f5, 0x0a0c10, .7));
+      const key = new THREE.DirectionalLight(0xffffff, .5); key.position.set(-2.5, 3.5, 4); scene.add(key);
+
+      const chrome = new THREE.MeshStandardMaterial({ color: 0xd4d9df, roughness: .17, metalness: 1, envMapIntensity: 1.25 });
+      const steel = new THREE.MeshStandardMaterial({ color: 0x8b929b, roughness: .3, metalness: 1, envMapIntensity: 1 });
+      const tooth = new THREE.MeshStandardMaterial({ color: 0xf3f2ec, roughness: .35, metalness: .25, envMapIntensity: .6 });
+      const voidMat = new THREE.MeshBasicMaterial({ color: 0x020202 });
+      const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff2a1a });
+
+      const G = (d, w) => Math.exp(-(d * d) / (w * w));
+      const ss = (a, b, x) => { const u = Math.max(0, Math.min(1, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
+      const EY = .02, EX = .37;   // eye socket centres, as a direction from the middle of the head
+
+      // cranium + face in one piece: a sphere pushed into shape
+      const geo = new THREE.SphereGeometry(1, 144, 112), pos = geo.attributes.position, v = new THREE.Vector3();
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i);
+        const x = v.x, y = v.y, z = v.z, ax = Math.abs(x), front = ss(.05, .5, z);
+        let r = 1;
+        r -= .32 * G(Math.hypot((ax - EX) / 1.3, y - EY - (ax - EX) * .22), .2) * front;    // eye sockets, slanted into a scowl
+        r += .085 * G(y - .25 - (ax - EX) * .2, .085) * G(ax - .36, .42) * front;           // brow ridge
+        r += .05 * G(ax, .09) * G(y - .02, .22) * front;                                    // nose bridge
+        r -= .06 * G(ax, .12) * G(y + .3, .12) * front;                                     // dip around the nose
+        r += .09 * G(ax - .56, .15) * G(y + .25, .1) * ss(-.1, .45, z);                     // cheekbones
+        r -= .07 * G(ax - .86, .2) * G(y + .02, .25);                                       // temples
+        r -= .1 * G(ax - .5, .2) * G(y + .52, .13) * front;                                 // hollow cheeks
+        v.multiplyScalar(r);
+        const taper = 1 - .3 * ss(-.08, -.75, y);                                           // face narrows to the jaw
+        v.x *= .88 * taper; v.z *= (y < 0 ? 1 - .12 * ss(0, -.7, y) : 1) * 1.04;
+        v.y = Math.max(v.y * 1.06, -.66);                                                   // flat where the teeth sit
+        pos.setXYZ(i, v.x, v.y, v.z);
+      }
+      geo.computeVertexNormals();
+
+      const bot = new THREE.Group(); scene.add(bot);
+      const head = new THREE.Group(); bot.add(head);
+      mesh(geo, chrome, head);
+      mesh(new THREE.CircleGeometry(.62, 40), voidMat, head, 0, -.655, .1).rotation.x = Math.PI / 2;   // roof of the mouth
+
+      // eyes: black sockets with a red lens and its glow
+      const eyes = [-1, 1].map((s) => {
+        const g = new THREE.Group(); g.position.set(s * EX * .86, EY * 1.06, .74); head.add(g);
+        const hole = mesh(new THREE.SphereGeometry(.17, 28, 20), voidMat, g, 0, 0, -.06); hole.scale.set(1.25, .95, .5);
+        const ring = mesh(new THREE.TorusGeometry(.085, .018, 10, 32), steel, g, 0, 0, .03);
+        const lens = mesh(new THREE.SphereGeometry(.062, 24, 16), eyeMat, g, 0, 0, .03);
+        const glowS = halo(0xff2010, .7, g, 0, 0, .12);
+        const light = new THREE.PointLight(0xff2010, .6, 1.4, 2); light.position.set(0, 0, .2); g.add(light);
+        return { ring, lens, glowS, light };
+      });
+      const tri = new THREE.Shape(); tri.moveTo(0, .12); tri.quadraticCurveTo(.1, -.04, .085, -.1);
+      tri.quadraticCurveTo(0, -.06, -.085, -.1); tri.quadraticCurveTo(-.1, -.04, 0, .12);
+      const nose = mesh(new THREE.ShapeGeometry(tri, 12), voidMat, head, 0, -.31, .955); nose.rotation.x = .2;   // nasal cavity
+
+      // teeth: blocks set along the dental arch
+      const ARX = .47, ARZ = .8;
+      const arch = (a) => new THREE.Vector3(Math.sin(a) * ARX, 0, Math.cos(a) * ARZ);
+      function teeth(parent, y, h, n, spread) {
+        for (let i = 0; i < n; i++) {
+          const a = (i - (n - 1) / 2) / ((n - 1) / 2) * spread, p = arch(a);
+          const tt = mesh(new THREE.BoxGeometry(.054, h, .06), tooth, parent, p.x, y, p.z);
+          tt.rotation.y = Math.atan2(Math.sin(a) * ARZ, Math.cos(a) * ARX);
+        }
+        // the dark of the mouth behind them, so each tooth reads on its own
+        const gum = mesh(new THREE.CylinderGeometry(1, 1, h * .96, 40, 1, true, -spread - .1, spread * 2 + .2), voidMat, parent, 0, y, 0);
+        gum.scale.set(ARX - .02, 1, ARZ - .02);
+      }
+      teeth(head, -.735, .16, 12, 1.0);
+
+      // lower jaw, hinged just below the ears
+      const jaw = new THREE.Group(); jaw.position.set(0, -.3, -.05); head.add(jaw);
+      const HY = -.3, HZ = -.05;   // hinge, in head space
+      const bar = new THREE.TorusGeometry(1, .1, 20, 72, Math.PI);          // U-shaped jawbone
+      const jb = mesh(bar, chrome, jaw, 0, -1.08 - HY, .0 - HZ);
+      jb.rotation.x = Math.PI / 2; jb.scale.set(ARX + .03, ARZ + .03, 1.25);
+      const chin = mesh(new THREE.SphereGeometry(.2, 32, 20), chrome, jaw, 0, -1.12 - HY, .76 - HZ); chin.scale.set(1.3, .62, .5);
+      const lower = new THREE.Group(); lower.position.set(0, -HY, -HZ); lower.scale.set(.93, 1, .95); jaw.add(lower);
+      teeth(lower, -.9, .12, 12, .94);
+      [-1, 1].forEach((s) => {                                              // the rising part of the jaw
+        const ramus = mesh(new THREE.BoxGeometry(.1, .7, .22), chrome, jaw, s * (ARX + .05), -.72 - HY, .02 - HZ);
+        ramus.rotation.x = -.18; ramus.rotation.z = s * -.12;
+        const pin = mesh(new THREE.CylinderGeometry(.075, .075, .08, 24), steel, jaw, s * (ARX + .11), -.38 - HY, -.03 - HZ);
+        pin.rotation.z = Math.PI / 2;
+        // jaw piston, cheekbone to jawline
+        const piston = mesh(new THREE.CylinderGeometry(.022, .022, .5, 12), steel, head, s * .5, -.62, .46);
+        piston.rotation.x = .25; piston.rotation.z = s * .12;
+        const sleeve = mesh(new THREE.CylinderGeometry(.036, .036, .2, 12), chrome, head, s * .515, -.47, .425);
+        sleeve.rotation.x = .25; sleeve.rotation.z = s * .12;
+      });
+
+      // neck: a hydraulic column and two struts
+      const neck = new THREE.Group(); bot.add(neck);
+      mesh(new THREE.CylinderGeometry(.2, .24, .9, 24), steel, neck, 0, -1.45, -.25);
+      [-1, 1].forEach((s) => {
+        const strut = mesh(new THREE.CylinderGeometry(.035, .035, .95, 12), chrome, neck, s * .32, -1.42, -.1); strut.rotation.z = s * .12;
+      });
+      for (let i = 0; i < 4; i++) mesh(new THREE.TorusGeometry(.225, .02, 8, 32), chrome, neck, 0, -1.15 - i * .16, -.25).rotation.x = Math.PI / 2;
+
+      let glow = 0, open = 0;
+      function update(c) {
+        const { t, k, state, speaking, amp } = c;
+        const target = state === 'offline' ? .03
+          : state === 'listening' ? 1.15
+          : state === 'thinking' ? .6 + .45 * Math.sin(t * 6.5)
+          : speaking ? .7 + amp * .5
+          : .75 + .06 * Math.sin(t * 1.7);
+        glow = L(glow, target, state === 'thinking' ? .5 : k);
+        const scan = state === 'thinking' ? Math.sin(t * 2.2) * .035 : 0;
+        eyeMat.color.setRGB(Math.min(1, .15 + glow), .16 * glow, .1 * glow);
+        eyes.forEach((e) => {
+          e.lens.position.x = e.ring.position.x = c.px * .035 + scan;
+          e.lens.position.y = e.ring.position.y = c.py * .025;
+          e.glowS.position.x = e.lens.position.x; e.glowS.position.y = e.lens.position.y;
+          e.glowS.material.opacity = Math.min(1, glow * .8); e.glowS.scale.setScalar(.45 + glow * .35);
+          e.light.intensity = glow * .9;
+          e.lens.scale.y = Math.max(.1, c.lid);        // the shutter blink
+        });
+        open = L(open, speaking ? amp : 0, .5);
+        jaw.rotation.x = open * .2 + (state === 'offline' ? .05 : 0);
+
+        bot.position.y = .3 + Math.sin(t * 1.1) * .02;
+        head.rotation.y = L(head.rotation.y, c.px * .4 + (state === 'thinking' ? Math.sin(t * .7) * .12 : 0), k * .5);
+        head.rotation.x = L(head.rotation.x, -c.py * .2 + (state === 'listening' ? -.06 : state === 'offline' ? .22 : 0), k * .5);
+        head.rotation.z = L(head.rotation.z, state === 'listening' ? -.07 : 0, k * .5);
+      }
+      return { scene, camera, update };
+    }
+
+    // ---- r2d2: an astromech dome ------------------------------------------------
+    function buildAstromech() {
+      const scene = new THREE.Scene(), camera = stdCamera(.4, 7.2);
+      camera.lookAt(0, .1, 0);
+      scene.environment = env;
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x1a2230, .5));
+      const key = new THREE.DirectionalLight(0xffffff, .6); key.position.set(-2.5, 3.5, 4); scene.add(key);
+
+      const silver = new THREE.MeshStandardMaterial({ color: 0xcdd2d8, roughness: .3, metalness: 1, envMapIntensity: 1.05 });
+      const blue = new THREE.MeshStandardMaterial({ color: 0x1b4fc0, roughness: .32, metalness: .55, envMapIntensity: .8 });
+      const white = new THREE.MeshStandardMaterial({ color: 0xeceff2, roughness: .42, metalness: .1, envMapIntensity: .4 });
+      const dark = new THREE.MeshStandardMaterial({ color: 0x14181d, roughness: .4, metalness: .8, envMapIntensity: .6 });
+      const glass = new THREE.MeshPhysicalMaterial({ color: 0x020305, roughness: .04, metalness: .2, clearcoat: 1, clearcoatRoughness: .03, envMapIntensity: 1.5 });
+
+      const F = Math.PI / 2;   // sphere phi that faces the viewer
+      const dir = (phi, th) => new THREE.Vector3(-Math.cos(phi) * Math.sin(th), Math.cos(th), Math.sin(phi) * Math.sin(th));
+      const Z = new THREE.Vector3(0, 0, 1);
+      /** Put an object on the dome at (phi, theta), facing outward. */
+      const onDome = (obj, phi, th, r = 1) => {
+        const d = dir(phi, th); obj.position.copy(d).multiplyScalar(r); obj.quaternion.setFromUnitVectors(Z, d); return obj;
+      };
+      /** A panel that follows the dome's curve. */
+      const patch = (parent, mat, p0, p1, t0, t1, r = 1.006) =>
+        mesh(new THREE.SphereGeometry(r, 32, 12, p0, p1 - p0, t0, t1 - t0), mat, parent);
+
+      const bot = new THREE.Group(); scene.add(bot);
+      // body: the top of the white barrel, with its blue trim
+      const body = new THREE.Group(); bot.add(body);
+      mesh(new THREE.CylinderGeometry(1, 1, 1.1, 72), white, body, 0, -.62, 0);
+      mesh(new THREE.CylinderGeometry(1.035, 1.035, .1, 72), silver, body, 0, -.05, 0);
+      const band = (p0, p1, y, h, mat = blue) =>
+        mesh(new THREE.CylinderGeometry(1.008, 1.008, h, 32, 1, true, p0, p1 - p0), mat, body, 0, y, 0);
+      band(-.34, .34, -.3, .14); band(-.34, .34, -.52, .14);           // front vents
+      band(-.34, .34, -.41, .04, dark);
+      band(.5, 1.0, -.4, .38); band(-1.0, -.5, -.4, .38);              // side panels
+      [[.58, .92], [-.92, -.58]].forEach(([a, b]) => mesh(new THREE.CylinderGeometry(1.014, 1.014, .26, 16, 1, true, a, b - a), silver, body, 0, -.4, 0));
+
+      // dome: turns on the body
+      const dome = new THREE.Group(); bot.add(dome);
+      mesh(new THREE.SphereGeometry(1, 96, 48, 0, Math.PI * 2, 0, Math.PI / 2), silver, dome);
+      for (let i = 0; i < 6; i++) {                                    // crown panels
+        const p0 = i * Math.PI / 3 + .07; patch(dome, blue, p0, p0 + Math.PI / 3 - .14, .16, .44);
+      }
+      patch(dome, blue, 0, Math.PI * 2, 1.44, 1.53);                   // base stripe
+      [[F + .56, F + 1.08], [F - 1.08, F - .56], [F + 1.5, F + 2.1], [F - 2.1, F - 1.5], [F + 2.5, F + 3.78]]
+        .forEach(([a, b]) => {                                         // side and rear panels: blue frames, silver insets
+          patch(dome, blue, a, b, .66, 1.3); patch(dome, silver, a + .07, b - .07, .74, 1.0, 1.009);
+        });
+      // radar eye: a blue housing with a black lens
+      patch(dome, blue, F - .3, F + .3, .58, 1.34, 1.03);
+      patch(dome, silver, F - .34, F + .34, .54, .58, 1.032); patch(dome, silver, F - .34, F + .34, 1.34, 1.38, 1.032);
+      const lens = onDome(new THREE.Group(), F, .96, 1.035); dome.add(lens);
+      mesh(new THREE.TorusGeometry(.2, .035, 16, 48), silver, lens);
+      mesh(new THREE.SphereGeometry(.19, 40, 24), glass, lens, 0, 0, -.03).scale.z = .6;
+      const pupil = mesh(new THREE.CircleGeometry(.05, 24), new THREE.MeshBasicMaterial({ color: 0x8a1410 }), lens, 0, 0, .087);
+      // holo projector
+      const holo = onDome(new THREE.Group(), F + .68, .52, 1.0); dome.add(holo);
+      mesh(new THREE.CylinderGeometry(.1, .12, .12, 28), silver, holo, 0, 0, .05).rotation.x = Math.PI / 2;
+      mesh(new THREE.CylinderGeometry(.06, .075, .1, 24), blue, holo, 0, 0, .13).rotation.x = Math.PI / 2;
+      mesh(new THREE.CircleGeometry(.045, 20), glass, holo, 0, 0, .182);
+      // status light: the round red-and-blue indicator
+      const statusMat = new THREE.MeshBasicMaterial({ color: 0xff3020 });
+      const status = onDome(new THREE.Group(), F + .62, 1.14, 1.012); dome.add(status);
+      mesh(new THREE.TorusGeometry(.085, .02, 10, 32), silver, status);
+      mesh(new THREE.CircleGeometry(.07, 24), statusMat, status, 0, 0, .004);
+      const statusGlow = halo(0xff3020, .5, status, 0, 0, .05);
+      // logic display: two rows of small lights
+      const blips = [];
+      const logic = onDome(new THREE.Group(), F - .64, 1.1, 1.012); dome.add(logic);
+      mesh(new THREE.PlaneGeometry(.46, .2), dark, logic);
+      for (let row = 0; row < 2; row++) for (let col = 0; col < 6; col++) {
+        const m = new THREE.MeshBasicMaterial({ color: 0x2a6bff });
+        mesh(new THREE.PlaneGeometry(.052, .06), m, logic, -.175 + col * .07, .04 - row * .08, .004);
+        blips.push({ m, seed: Math.random() * 10, on: 0 });
+      }
+
+      const RED = new THREE.Color('#ff3020'), BLU = new THREE.Color('#3a7bff'), WHT = new THREE.Color('#e8f0ff'), col = new THREE.Color();
+      let dim = 0, wob = 0;
+      function update(c) {
+        const { t, k, state, awake, speaking, amp } = c;
+        dim = L(dim, awake ? 1 : .05, k);
+        // status light: slow red/blue swap, aqua while listening
+        const swap = .5 + .5 * Math.sin(t * (state === 'thinking' ? 9 : 1.6));
+        col.copy(RED).lerp(BLU, swap); if (state === 'listening') col.copy(AQUA);
+        statusMat.color.copy(col).multiplyScalar(dim);
+        statusGlow.material.color.copy(statusMat.color); statusGlow.material.opacity = .6 * dim;
+        // logic lights: idle shimmer, busy when thinking, driven by the voice when speaking
+        const rate = state === 'thinking' ? 14 : speaking ? 10 : state === 'listening' ? 1.5 : 3;
+        blips.forEach((b, i) => {
+          const n = Math.sin(t * rate * (.6 + (b.seed % 1)) + b.seed * 7);
+          const lit = speaking ? (n > .9 - amp * 1.6 ? 1 : .12) : state === 'listening' ? .85 : n > .2 ? 1 : .15;
+          b.on = L(b.on, lit, .35);
+          b.m.color.copy(i % 5 === 0 ? WHT : BLU).multiplyScalar(b.on * dim);
+        });
+        pupil.material.color.setRGB(.55 * dim + (speaking ? amp * .4 : 0), .08 * dim, .06 * dim);
+
+        // the dome swivels to look; the body stays put
+        wob = L(wob, speaking ? amp : 0, .4);
+        const swivel = state === 'thinking' ? Math.sin(t * 2.4) * .45 : speaking ? Math.sin(t * 13) * .05 * wob : 0;
+        dome.rotation.y = L(dome.rotation.y, c.px * .55 + swivel, k * .7);
+        bot.rotation.z = L(bot.rotation.z, (state === 'listening' ? .09 : 0) + (speaking ? Math.sin(t * 9) * .025 * wob : 0), k);
+        bot.rotation.x = L(bot.rotation.x, -c.py * .1 + (state === 'offline' ? .12 : 0), k * .5);
+        bot.position.y = .05 + Math.sin(t * 1.2) * .02 + (speaking ? wob * .04 : 0);
+      }
+      return { scene, camera, update };
+    }
+
+    const builders = { jasper: buildJasper, pepper: buildPepper, hal9000: buildHal, terminator: buildSkull, r2d2: buildAstromech };
+    const built = {};
+    const get = (name) => built[name] || (built[name] = builders[name]());
+    let current = 'jasper', swapTimer = null;
+    get(current);
+
+    // ---- what every face shares -------------------------------------------------
+    let fstate = 'offline';
     let amp = 0, extAmp = 0, extAt = -1e9, blink = 0, nextBlink = 2;
     const ptr = { x: 0, y: 0 };                      // eased gaze, -1..1, +y is up
     const pointer = { x: 0, y: 0, at: -1e9 };
@@ -793,86 +1301,62 @@
     function resize() {
       // layout size, not getBoundingClientRect: the head and face are transformed
       const w = Math.max(1, canvas.clientWidth), h = Math.max(1, canvas.clientHeight);
-      renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+      for (const n in built) { built[n].camera.aspect = w / h; built[n].camera.updateProjectionMatrix(); }
     }
     if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
     addEventListener('resize', resize); resize();
 
     const clock = new THREE.Clock();
-    const L = (a, b, k) => a + (b - a) * k;
-    let t = 0, shownAt = -1e9;
+    const c = { t: 0, k: 0, state: fstate, awake: false, speaking: false, amp: 0, lid: 1, px: 0, py: 0 };
     function frame() {
       requestAnimationFrame(frame);
       const dt = Math.min(clock.getDelta(), .05), now = performance.now();
-      if (body.dataset.face === 'jasper') shownAt = now;
-      else if (now - shownAt > 1000) return;         // hidden: don't render
-      if (!calm) t += dt;                            // reduced motion: no bobbing or pulsing
-      const k = 1 - Math.pow(.001, dt), tg = S[jstate], awake = jstate !== 'offline';
-      for (const n in tg) p[n] = L(p[n], tg[n], k);
-
-      // colour
-      cur.lerp(jstate === 'alert' ? alertCol : accent, k);
-      const pulse = jstate === 'alert' ? .75 + .25 * Math.sin(t * 10) : 1;
-      glow.color.copy(cur).multiplyScalar(pulse);
+      if (!calm) c.t += dt;                          // reduced motion: no bobbing or pulsing
+      const k = 1 - Math.pow(.001, dt), awake = fstate !== 'offline';
 
       // blink
-      if (awake && !calm) { nextBlink -= dt; if (nextBlink < 0) { blink = 1; nextBlink = jstate === 'alert' ? 6 : 2 + Math.random() * 3.5; } }
+      if (awake && !calm) { nextBlink -= dt; if (nextBlink < 0) { blink = 1; nextBlink = 2 + Math.random() * 3.5; } }
       blink = Math.max(0, blink - dt * 7);
-      const lid = 1 - Math.sin(Math.min(1, blink) * Math.PI) * .92;
 
       // where to look: a person the camera sees, else the pointer, else wander
       let lx = 0, ly = 0;
-      if (jstate === 'idle' || jstate === 'listening' || jstate === 'speaking') {
+      if (fstate === 'idle' || fstate === 'listening' || fstate === 'speaking') {
         if (now - seen.at < 2500) { lx = seen.x; ly = seen.y; }
         else if (now - pointer.at < 3000) { lx = pointer.x; ly = pointer.y; }
         else if (!calm) {
-          if (t > drift.next) { drift.x = (Math.random() - .5) * .9; drift.y = (Math.random() - .5) * .5; drift.next = t + 2 + Math.random() * 3; }
+          if (c.t > drift.next) { drift.x = (Math.random() - .5) * .9; drift.y = (Math.random() - .5) * .5; drift.next = c.t + 2 + Math.random() * 3; }
           lx = drift.x; ly = drift.y;
         }
       }
       ptr.x = L(ptr.x, lx, k * .6); ptr.y = L(ptr.y, ly, k * .6);
 
-      // gaze + eyes
-      let gx = p.gx + ptr.x * .07;
-      const gy = p.gy + ptr.y * .05;
-      if (jstate === 'thinking') gx += Math.sin(t * .9) * .05;
-      placeEye(eyeL, -.36 + gx, gy); placeEye(eyeR, .36 + gx, gy);
-      const bounce = jstate === 'happy' ? 1 + Math.sin(t * 9) * .06 : 1;
-      eyeL.scale.set(p.sx, p.sy * lid * bounce, .3); eyeR.scale.set(p.sx, p.sy * lid * bounce, .3);
-      eyeL.rotation.z = p.tilt; eyeR.rotation.z = -p.tilt;
+      // speech level: follows the real TTS loudness; falls to zero if levels stop arriving
+      const speaking = fstate === 'speaking';
+      amp = L(amp, speaking && now - extAt < 250 ? extAmp : 0, 1 - Math.pow(1e-6, dt));
 
-      // mouth follows the real TTS loudness; closes if levels stop arriving
-      const speaking = jstate === 'speaking';
-      const target = speaking && now - extAt < 250 ? extAmp : 0;
-      amp = L(amp, target, 1 - Math.pow(1e-6, dt));
-      talk.visible = speaking; smile.visible = !speaking;
-      talk.scale.set(1.25 - amp * .35, .12 + amp * 1.05, 1);
-      const sm = jstate === 'happy' ? 1.35 : jstate === 'alert' ? .55 : jstate === 'thinking' || !awake ? .7 : 1;
-      smile.scale.x = L(smile.scale.x, sm, k); smile.scale.y = L(smile.scale.y, jstate === 'alert' ? .25 : sm, k);
-
-      // ears, antenna, orbit
-      const ep = jstate === 'listening' ? 1 + .18 * Math.sin(t * 6) : 1;
-      earRings.forEach((r) => { r.scale.setScalar(L(r.scale.x, ep, .3)); });
-      tip.scale.setScalar(jstate === 'thinking' ? 1 + .35 * Math.sin(t * 8) : jstate === 'alert' ? 1.3 : 1 + .08 * Math.sin(t * 2));
-      orbit.visible = jstate === 'thinking'; orbit.rotation.y = t * 3;
-
-      // body motion
-      bot.position.y = .12 + Math.sin(t * (awake ? 1.4 : .8)) * .05 + (jstate === 'happy' ? Math.abs(Math.sin(t * 4.5)) * .06 : 0);
-      const ry = ptr.x * .35 + (jstate === 'alert' ? Math.sin(t * 24) * .015 : 0);
-      const rx = -ptr.y * .2 - p.head + (speaking ? amp * .04 : 0);
-      bot.rotation.y = L(bot.rotation.y, ry, k * .6); bot.rotation.x = L(bot.rotation.x, rx, k * .6);
-      bot.rotation.z = L(bot.rotation.z, jstate === 'listening' ? .1 : jstate === 'thinking' ? -.07 : 0, k * .6);
-      tie.rotation.z = Math.sin(t * 1.4) * .04;
-
-      renderer.render(scene, camera);
+      c.k = k; c.state = fstate; c.awake = awake; c.speaking = speaking; c.amp = amp;
+      c.lid = 1 - Math.sin(Math.min(1, blink) * Math.PI) * .92; c.px = ptr.x; c.py = ptr.y;
+      const f = get(current);
+      f.update(c);
+      renderer.render(f.scene, f.camera);
     }
     frame();
 
     return {
-      setState: (name) => { if (S[name]) jstate = name; },
+      setState: (name) => { fstate = name; },
       setLevel: (v) => { extAmp = Math.max(0, Math.min(1, +v || 0)); extAt = performance.now(); },
       /** Gaze target, -1..1 on each axis in screen terms (+y is down); fades if not refreshed. */
       lookAt: (x, y) => { seen.x = x; seen.y = -y; seen.at = performance.now(); },
+      /** Morph to another face: the canvas shrinks and blurs out, the scene swaps, it comes back. */
+      setFace: (name) => {
+        if (!builders[name] || name === current && !swapTimer) return;
+        clearTimeout(swapTimer);
+        const swap = () => { swapTimer = null; current = name; get(name); resize(); canvas.classList.remove('swap'); };
+        if (calm) return swap();
+        canvas.classList.add('swap');
+        swapTimer = setTimeout(swap, 260);
+      },
     };
   }
 
