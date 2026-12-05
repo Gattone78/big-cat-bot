@@ -122,3 +122,23 @@ export class SentenceSplitter {
     return rest || null;
   }
 }
+
+// An outright request to change face ("turn into the terminator", "go back to
+// normal"). The local brain acts on these itself instead of trusting the model
+// to make the tool call. Returns a face name or null.
+const FACE_VERB = /\b(?:turn|change|switch|morph|transform|go)\s+(?:(?:you|yourself|your face|back)\s+)*(?:in)?to\b|\bbecome\b/i;
+const FACE_NAMES = [
+  ['terminator', /\bterminator\b|\bt[- ]?800\b|\bskull\b/i],
+  ['hal9000', /\bhal\b|\bhal[- ]?9000\b/i],
+  ['r2d2', /\br2[- ]?d2\b|\bartoo\b|\bastromech\b|\br2\b/i],
+  ['pepper', /\bpepper\b/i],
+  ['jasper', /\bjasper\b|\byourself\b|\bnormal\b|\byour (?:usual|regular|own|old) (?:self|face)\b/i],
+];
+export function requestedFace(text) {
+  const verb = FACE_VERB.exec(text ?? '');
+  if (!verb) return null;
+  const rest = text.slice(verb.index + verb[0].length);
+  if (rest.split(/\s+/).length > 8) return null;          // a long sentence is about something else
+  for (const [name, re] of FACE_NAMES) if (re.test(rest)) return name;
+  return null;
+}
