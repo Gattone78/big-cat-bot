@@ -12,6 +12,14 @@ import {
 import { startMic, startCamera } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
+import { personaPrompt } from './persona.js';
+import { nowText } from './clock.js';
+import {
+  searchBackend, searchToolDeclarationsOpenAI, searchToolHandlers, searchPrompt,
+} from './search.js';
+import {
+  memoryCount, memoryPrompt, memoryToolDeclarationsOpenAI, memoryToolHandlers,
+} from './memory.js';
 import { float32ToWav, parseWav, resamplePcm16, SentenceSplitter } from './local-util.js';
 
 // ---- config ------------------------------------------------------------------
@@ -97,6 +105,8 @@ const faceToolOpenAI = {
 };
 const localToolHandlers = {
   ...toolHandlers,
+  ...searchToolHandlers,
+  ...memoryToolHandlers,
   set_face: ({ face: name }) => {
     if (!FACES.includes(name)) return { error: `unknown face: ${name}` };
     face.setFace(name);
@@ -104,20 +114,22 @@ const localToolHandlers = {
     return { face: name, voice: currentVoice };
   },
 };
-const tools = [...toolDeclarationsOpenAI, faceToolOpenAI];
+const tools = [...toolDeclarationsOpenAI, ...searchToolDeclarationsOpenAI, ...memoryToolDeclarationsOpenAI, faceToolOpenAI];
+console.log(`[memory] ${memoryCount()} notes remembered`);
+console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'off — set SEARXNG_URL or BRAVE_API_KEY to enable'}`);
 
-// ---- system prompt (same text as index.js, plus TTS plain-text rule) ---------
+// ---- system prompt (persona.md, then the same rules as index.js plus TTS) ----
 
 const entities = await listEntities();
 console.log(`[ha] ${entities.length} controllable entities known`);
 
-const SYSTEM_PROMPT =
+// Everything but the memory notes, which can change mid-run.
+const BASE_PROMPT =
+  personaPrompt() + '\n\n# Your body and tools\n\n' +
   (VIDEO_SOURCE === 'none'
-    ? 'You are a compact, friendly home assistant robot. You hear through a mic ' +
-      'but have no camera right now; if asked what you see, say so. '
-    : 'You are a compact, friendly home assistant robot on a desk. You can see ' +
-      'through a webcam and hear through a mic. ') +
-  'Keep spoken replies short. ' +
+    ? 'You hear through a mic but have no camera right now; if asked what you ' +
+      'see, say so. '
+    : 'You can see through a webcam and hear through a mic. ') +
   'Your face is shown on a display and can morph between personas: call set_face ' +
   'when the conversation topic clearly fits one (see the tool description), and ' +
   'call it with "jasper" to return to normal when the topic passes. Do not ' +
@@ -127,7 +139,10 @@ const SYSTEM_PROMPT =
   'what the user said, your reasoning, or your intentions. Only call tools when ' +
   'the user clearly asks for that action; if they make a filler sound or brief ' +
   'acknowledgment (mm-hmm, okay, yeah), answer with a short word and no tool ' +
-  'calls.' + eventPrompt() + ' ' + haPrompt(entities);
+  'calls. Every message starts with a [Now: ...] line giving the current local ' +
+  'date and time. The system adds it; the person did not say it. Use it for ' +
+  'anything about the time, the date or how long ago something was, and do not ' +
+  'mention it otherwise.' + searchPrompt() + eventPrompt() + ' ' + haPrompt(entities);
 
 // ---- state -------------------------------------------------------------------
 
@@ -426,9 +441,11 @@ function remember(userText, reply) {
  */
 async function respond(turn, userContent, timings, live) {
   const messages = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: BASE_PROMPT + memoryPrompt() },
     ...history,
-    { role: 'user', content: userContent },
+    // The clock rides on the newest message only (history stores the bare
+    // text), so the long system prompt + history prefix stays cacheable.
+    { role: 'user', content: [{ type: 'text', text: `[Now: ${nowText()}]` }, ...userContent] },
   ];
 
   const splitter = new SentenceSplitter({ eagerFirst: true });

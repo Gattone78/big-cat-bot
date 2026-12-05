@@ -56,14 +56,27 @@ browser (full-screen it with F11). States: idle (blinks, glances), listening
 the audio), offline (dim). The bot's words appear as a caption while it speaks.
 
 The face morphs between personas to match the topic — the model picks one with
-the `set_face` tool: `jasper` (default — a 3D butler robot with glowing eyes, an
-antenna and a bow tie), `pepper` (white humanoid with ring eyes), `hal9000` (red camera
-eye — space/AI), `terminator` (chrome skull — security/action), `r2d2`
-(astromech dome — Star Wars/tinkering). Each persona maps the same states onto
-its own anatomy (HAL's glow breathes, the skull's jaw talks, R2's lights flicker).
+the `set_face` tool: `jasper` (default — a butler robot with glowing eyes, an
+antenna and a bow tie), `pepper` (glossy white humanoid with ring eyes),
+`hal9000` (red lens in a black panel — space/AI), `terminator` (chrome skull —
+security/action), `r2d2` (astromech dome — Star Wars/tinkering). Each persona
+maps the same states onto its own anatomy: HAL's lens breathes and flares with
+the voice, the skull's jaw talks and its eyes scan, the astromech's dome
+swivels to look at you while its lights flicker.
 
-Jasper is drawn with three.js (an npm dependency, served by the face server —
-no internet needed). A browser without WebGL shows `pepper` as the default instead.
+All five are 3D, drawn with three.js (an npm dependency, served by the face
+server — no internet needed) on one canvas. A browser without WebGL falls back
+to flat SVG versions of the four alternates, with `pepper` as the default.
+
+Who Jasper *is* — name, character, how he talks, example exchanges — lives in
+[`persona.md`](persona.md). Both brains read it at startup and put it at the
+top of the system prompt, so edit it and restart to change his personality.
+Set `PERSONA_FILE` in `.env` to use a different file.
+
+He also knows the date and time: the local brain stamps it on every message,
+and the Gemini brain has a `get_time` tool. Set `TZ` in `.env` if the machine's
+time zone is not the house's.
+
 
 The voice follows the face: Leda for jasper and pepper, Charon for hal9000, Orus for
 terminator, Puck for r2d2. The Live API fixes the voice per connection, so a
@@ -153,7 +166,7 @@ is a plain Node process on this machine — no k8s dependency.
 **Env vars** (see `.env.example`): `STT_URL`, `STT_MODEL`, `LLM_URL`,
 `LLM_MODEL`, `TTS_URL`, `TTS_API`, `TTS_VOICE`, `TTS_VOICE_MODE`,
 `TTS_EXAGGERATION`, `VAD_SILENCE_MS` (silence that ends a turn, default 400),
-`VAD_THRESHOLD`, `HISTORY_TURNS`, plus the usual `MIC_SOURCE` /
+`VAD_THRESHOLD`, `HISTORY_TURNS`, `PERSONA_FILE`, `TZ`, plus the usual `MIC_SOURCE` /
 `AUDIO_DEVICE` / `VIDEO_DEVICE` / `VIDEO_FPS` / `FACE_PORT` / `HA_URL` /
 `HA_TOKEN`.
 
@@ -177,6 +190,39 @@ same tools, same personas. The local brain speaks with your cloned voice
 `deploy/voices/`), and can give personas their own clips via
 `TTS_VOICE_HAL9000=…` etc.
 
+## Memory
+
+The bot keeps a short list of notes that survives restarts: tell it "remember
+that Sam takes his coffee black" and it calls `remember`; "forget that" calls
+`forget`. It may also save a lasting fact someone mentions about themselves or
+the household without being asked. The notes sit in the system prompt, so it
+simply knows them next time.
+
+They live in `memory.json` (git-ignored; `MEMORY_FILE` to move it), capped at
+`MEMORY_MAX_NOTES` (default 60) notes of up to 240 characters. It is plain
+JSON: `npm run memory` prints it, and you can edit or delete it by hand while
+the bot is stopped. The prompt tells the bot not to store secrets (passwords,
+door codes), but the file is unencrypted and anything said near the mic could
+end up in it, so check it now and then. The rolling conversation itself
+(`HISTORY_TURNS`) is still forgotten on restart; only the notes persist.
+
+## Web search
+
+With a search backend set in `.env`, the bot gets a `web_search` tool for news,
+sports, anything recent and facts it is unsure of. Without one the tool is not
+offered and it says it cannot look things up. Two backends:
+
+- `SEARXNG_URL=http://<host>:8080` — your own [SearXNG](https://docs.searxng.org).
+  Its JSON API is off by default: add `json` to `search.formats` in
+  `settings.yml`, or every search fails with a 403.
+- `BRAVE_API_KEY=…` — the Brave Search API; nothing to host.
+
+`npm run search -- "who won the F1 race"` checks the backend and prints what
+the bot would be given (the top `SEARCH_RESULTS`, default 5, trimmed to title,
+snippet, site and date). Only the query text leaves the machine — never audio
+or images — but with the local brain it is the one thing that does leave the
+LAN. A search adds a second or two of "thinking" face before the answer.
+
 ## Home Assistant tools
 
 `control_entity` acts on a device (on/off/toggle, brightness, thermostat
@@ -198,7 +244,7 @@ settings back.
 Set `HA_WATCH` to the entities worth hearing about and the local brain
 subscribes to Home Assistant's WebSocket API for their state changes — a door
 opening, motion, a doorbell `event.*` entity firing. Each change becomes a
-turn of its own on the GPU: the model either says one short sentence about it
+turn of its own on the GPU: the model either says a sentence or two about it
 or answers `SKIP` and stays silent, and with `HA_WATCH_INSTRUCTIONS` set it
 may also act using the tools above ("if the front door opens after 10pm, turn
 on light.hallway"). Nothing is configured in Home Assistant; the bot connects

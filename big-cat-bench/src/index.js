@@ -6,6 +6,14 @@
 import 'dotenv/config';
 import { GoogleGenAI, Modality, Type } from '@google/genai';
 import { listEntities, haPrompt, toolDeclarations, toolHandlers } from './ha.js';
+import { personaPrompt } from './persona.js';
+import { nowText } from './clock.js';
+import {
+  searchBackend, searchToolDeclarations, searchToolHandlers, searchPrompt,
+} from './search.js';
+import {
+  memoryCount, memoryPrompt, memoryToolDeclarations, memoryToolHandlers,
+} from './memory.js';
 import { startMic, startCamera, Player } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 
@@ -19,6 +27,9 @@ const AUDIO_OUT = process.env.AUDIO_OUT ?? 'face';   // 'face' (browser) or 'ffp
 const player = AUDIO_OUT === 'ffplay' ? new Player() : null;
 const face = startFaceServer();
 if (AUDIO_OUT === 'face') console.log('[audio] playing through the face page — open it and click once to enable sound');
+console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'off — set SEARXNG_URL or BRAVE_API_KEY to enable'}`);
+console.log(`[memory] ${memoryCount()} notes remembered`);
+const PERSONA = personaPrompt();   // read once; buildConfig runs on every reconnect
 let botLine = '';          // accumulates output transcription for the caption
 let lastLevelAt = 0;
 let turnAudioBytes = 0, turnAudioChunks = 0;
@@ -64,7 +75,18 @@ const faceToolDeclarations = [
     },
   },
 ];
+// A Live session runs for a long time on one system instruction, so the clock
+// is a tool here; the instruction only carries the date the session opened.
+const clockToolDeclarations = [
+  {
+    name: 'get_time',
+    description:
+      'Get the current local date and time. Call it for any question that depends on ' +
+      'the time of day or on today\'s date.',
+  },
+];
 const faceToolHandlers = {
+  get_time: () => ({ now: nowText() }),
   set_face: ({ face: name }) => {
     if (!FACES.includes(name)) return { error: `unknown face: ${name}` };
     face.setFace(name);
@@ -92,13 +114,15 @@ async function buildConfig() {
       voiceConfig: { prebuiltVoiceConfig: { voiceName: FACE_VOICES[currentFace] } },
     },
     systemInstruction:
-      'You are a compact, friendly home assistant robot on a desk. You can see ' +
-      'through a webcam and hear through a mic. Keep spoken replies short. ' +
+      PERSONA + '\n\n# Your body and tools\n\n' +
+      'You can see through a webcam and hear through a mic. ' +
       'Your face is shown on a display and can morph between personas: call set_face ' +
       'when the conversation topic clearly fits one (see the tool description), and ' +
       'call it with "jasper" to return to normal when the topic passes. Do not ' +
-      'announce the face change; just do it. ' + haPrompt(entities),
-    tools: [{ functionDeclarations: [...toolDeclarations, ...faceToolDeclarations] }],
+      'announce the face change; just do it. ' +
+      `This session opened on ${nowText()}; call get_time for the current time ` +
+      'or date instead of working it out from that.' + searchPrompt() + ' ' + haPrompt(entities) + memoryPrompt(),
+    tools: [{ functionDeclarations: [...toolDeclarations, ...searchToolDeclarations, ...memoryToolDeclarations, ...faceToolDeclarations, ...clockToolDeclarations] }],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     // Ask the server for a resumable handle; pass it back on reconnect.
@@ -187,7 +211,7 @@ async function handleMessage(msg) {
     face.state('thinking');
     const functionResponses = [];
     for (const fc of msg.toolCall.functionCalls) {
-      const handler = toolHandlers[fc.name] ?? faceToolHandlers[fc.name];
+      const handler = toolHandlers[fc.name] ?? searchToolHandlers[fc.name] ?? memoryToolHandlers[fc.name] ?? faceToolHandlers[fc.name];
       let response;
       try {
         response = handler ? await handler(fc.args ?? {}) : { error: `unknown tool ${fc.name}` };
