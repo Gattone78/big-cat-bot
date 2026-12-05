@@ -20,7 +20,9 @@ import {
 import {
   memoryCount, memoryPrompt, memoryToolDeclarationsOpenAI, memoryToolHandlers,
 } from './memory.js';
-import { float32ToWav, parseWav, resamplePcm16, SentenceSplitter } from './local-util.js';
+import {
+  float32ToWav, parseWav, resamplePcm16, SentenceSplitter, requestedFace,
+} from './local-util.js';
 
 // ---- config ------------------------------------------------------------------
 
@@ -95,7 +97,10 @@ const faceToolOpenAI = {
       'hal9000: calm red camera eye — space, AI, computers, deadpan moments. ' +
       'terminator: chrome skull — security, alarms, threats, action movies. ' +
       'r2d2: astromech dome — Star Wars, gadgets, tinkering, playful moods. ' +
-      'Switch when the topic clearly shifts and return to jasper afterwards.',
+      'Call it whenever someone asks you to turn into, become, switch to or be one of these ' +
+      '(the Terminator, HAL, R2-D2 or R2, Pepper, or back to Jasper, yourself or normal), and ' +
+      'keep that face until they ask for another. You may also switch on your own when the ' +
+      'topic clearly shifts, and then return to jasper afterwards.',
     parameters: {
       type: 'object',
       properties: { face: { type: 'string', enum: FACES, description: 'Which face to show.' } },
@@ -130,10 +135,13 @@ const BASE_PROMPT =
     ? 'You hear through a mic but have no camera right now; if asked what you ' +
       'see, say so. '
     : 'You can see through a webcam and hear through a mic. ') +
-  'Your face is shown on a display and can morph between personas: call set_face ' +
-  'when the conversation topic clearly fits one (see the tool description), and ' +
-  'call it with "jasper" to return to normal when the topic passes. Do not ' +
-  'announce the face change; just do it. ' +
+  'Your face is shown on a display and can morph between personas with the ' +
+  'set_face tool. When someone asks you to turn into or become one of them, ' +
+  'always call set_face; saying you have changed does nothing without the call, ' +
+  'and that face stays until they ask for another or for Jasper back. You may ' +
+  'also call it yourself when the topic clearly fits a face (see the tool ' +
+  'description), returning to "jasper" when the topic passes; do not announce ' +
+  'those changes. ' +
   'Your reply is spoken aloud by a TTS engine: plain conversational text only, ' +
   'no markdown, no emoji, no lists. Speak only the reply itself — never narrate ' +
   'what the user said, your reasoning, or your intentions. Only call tools when ' +
@@ -402,7 +410,19 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   }
   console.log(`You: ${clean}`);
 
-  const userContent = [{ type: 'text', text: clean }];
+  // "Turn into the terminator": switch now, in code, and tell the model it is
+  // done — a small model does not always make the tool call for this.
+  const askedFace = requestedFace(clean);
+  if (askedFace) {
+    console.log(`[face] asked for ${askedFace}`);
+    localToolHandlers.set_face({ face: askedFace });
+  }
+  const userContent = [{
+    type: 'text',
+    text: askedFace
+      ? `${clean}\n[Your face has just been switched to ${askedFace}, as asked. Do not call set_face for this; answer briefly in that face's manner.]`
+      : clean,
+  }];
   if (latestJpeg && Date.now() - latestJpegAt < 15_000) {
     userContent.push({
       type: 'image_url',

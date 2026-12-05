@@ -60,7 +60,10 @@ const faceToolDeclarations = [
       'hal9000: calm red camera eye — space, AI, computers, deadpan moments. ' +
       'terminator: chrome skull — security, alarms, threats, action movies. ' +
       'r2d2: astromech dome — Star Wars, gadgets, tinkering, playful moods. ' +
-      'Switch when the topic clearly shifts and return to jasper afterwards.',
+      'Call it whenever someone asks you to turn into, become, switch to or be one of these ' +
+      '(the Terminator, HAL, R2-D2 or R2, Pepper, or back to Jasper, yourself or normal), and ' +
+      'keep that face until they ask for another. You may also switch on your own when the ' +
+      'topic clearly shifts, and then return to jasper afterwards.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -116,10 +119,13 @@ async function buildConfig() {
     systemInstruction:
       PERSONA + '\n\n# Your body and tools\n\n' +
       'You can see through a webcam and hear through a mic. ' +
-      'Your face is shown on a display and can morph between personas: call set_face ' +
-      'when the conversation topic clearly fits one (see the tool description), and ' +
-      'call it with "jasper" to return to normal when the topic passes. Do not ' +
-      'announce the face change; just do it. ' +
+      'Your face is shown on a display and can morph between personas with the ' +
+      'set_face tool. When someone asks you to turn into or become one of them, ' +
+      'always call set_face; saying you have changed does nothing without the call, ' +
+      'and that face stays until they ask for another or for Jasper back. You may ' +
+      'also call it yourself when the topic clearly fits a face (see the tool ' +
+      'description), returning to "jasper" when the topic passes; do not announce ' +
+      'those changes. ' +
       `This session opened on ${nowText()}; call get_time for the current time ` +
       'or date instead of working it out from that.' + searchPrompt() + ' ' + haPrompt(entities) + memoryPrompt(),
     tools: [{ functionDeclarations: [...toolDeclarations, ...searchToolDeclarations, ...memoryToolDeclarations, ...faceToolDeclarations, ...clockToolDeclarations] }],
