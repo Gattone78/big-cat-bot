@@ -67,6 +67,10 @@ Who Jasper *is* — name, character, how he talks, example exchanges — lives i
 top of the system prompt, so edit it and restart to change his personality.
 Set `PERSONA_FILE` in `.env` to use a different file.
 
+He also knows the date and time: the local brain stamps it on every message,
+and the Gemini brain has a `get_time` tool. Set `TZ` in `.env` if the machine's
+time zone is not the house's.
+
 Jasper is drawn with three.js (an npm dependency, served by the face server —
 no internet needed). A browser without WebGL shows `pepper` as the default instead.
 
@@ -158,7 +162,7 @@ is a plain Node process on this machine — no k8s dependency.
 **Env vars** (see `.env.example`): `STT_URL`, `STT_MODEL`, `LLM_URL`,
 `LLM_MODEL`, `TTS_URL`, `TTS_API`, `TTS_VOICE`, `TTS_VOICE_MODE`,
 `TTS_EXAGGERATION`, `VAD_SILENCE_MS` (silence that ends a turn, default 400),
-`VAD_THRESHOLD`, `HISTORY_TURNS`, `PERSONA_FILE`, plus the usual `MIC_SOURCE` /
+`VAD_THRESHOLD`, `HISTORY_TURNS`, `PERSONA_FILE`, `TZ`, plus the usual `MIC_SOURCE` /
 `AUDIO_DEVICE` / `VIDEO_DEVICE` / `VIDEO_FPS` / `FACE_PORT` / `HA_URL` /
 `HA_TOKEN`.
 

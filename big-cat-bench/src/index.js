@@ -7,6 +7,7 @@ import 'dotenv/config';
 import { GoogleGenAI, Modality, Type } from '@google/genai';
 import { listEntities, haPrompt, toolDeclarations, toolHandlers } from './ha.js';
 import { personaPrompt } from './persona.js';
+import { nowText } from './clock.js';
 import { startMic, startCamera, Player } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 
@@ -66,7 +67,18 @@ const faceToolDeclarations = [
     },
   },
 ];
+// A Live session runs for a long time on one system instruction, so the clock
+// is a tool here; the instruction only carries the date the session opened.
+const clockToolDeclarations = [
+  {
+    name: 'get_time',
+    description:
+      'Get the current local date and time. Call it for any question that depends on ' +
+      'the time of day or on today\'s date.',
+  },
+];
 const faceToolHandlers = {
+  get_time: () => ({ now: nowText() }),
   set_face: ({ face: name }) => {
     if (!FACES.includes(name)) return { error: `unknown face: ${name}` };
     face.setFace(name);
@@ -99,8 +111,10 @@ async function buildConfig() {
       'Your face is shown on a display and can morph between personas: call set_face ' +
       'when the conversation topic clearly fits one (see the tool description), and ' +
       'call it with "jasper" to return to normal when the topic passes. Do not ' +
-      'announce the face change; just do it. ' + haPrompt(entities),
-    tools: [{ functionDeclarations: [...toolDeclarations, ...faceToolDeclarations] }],
+      'announce the face change; just do it. ' +
+      `This session opened on ${nowText()}; call get_time for the current time ` +
+      'or date instead of working it out from that. ' + haPrompt(entities),
+    tools: [{ functionDeclarations: [...toolDeclarations, ...faceToolDeclarations, ...clockToolDeclarations] }],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     // Ask the server for a resumable handle; pass it back on reconnect.

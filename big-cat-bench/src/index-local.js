@@ -13,6 +13,7 @@ import { startMic, startCamera } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
 import { personaPrompt } from './persona.js';
+import { nowText } from './clock.js';
 import { float32ToWav, parseWav, resamplePcm16, SentenceSplitter } from './local-util.js';
 
 // ---- config ------------------------------------------------------------------
@@ -127,7 +128,10 @@ const SYSTEM_PROMPT =
   'what the user said, your reasoning, or your intentions. Only call tools when ' +
   'the user clearly asks for that action; if they make a filler sound or brief ' +
   'acknowledgment (mm-hmm, okay, yeah), answer with a short word and no tool ' +
-  'calls.' + eventPrompt() + ' ' + haPrompt(entities);
+  'calls. Every message starts with a [Now: ...] line giving the current local ' +
+  'date and time. The system adds it; the person did not say it. Use it for ' +
+  'anything about the time, the date or how long ago something was, and do not ' +
+  'mention it otherwise.' + eventPrompt() + ' ' + haPrompt(entities);
 
 // ---- state -------------------------------------------------------------------
 
@@ -428,7 +432,9 @@ async function respond(turn, userContent, timings, live) {
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
     ...history,
-    { role: 'user', content: userContent },
+    // The clock rides on the newest message only (history stores the bare
+    // text), so the long system prompt + history prefix stays cacheable.
+    { role: 'user', content: [{ type: 'text', text: `[Now: ${nowText()}]` }, ...userContent] },
   ];
 
   const splitter = new SentenceSplitter({ eagerFirst: true });
