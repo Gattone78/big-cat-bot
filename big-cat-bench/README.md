@@ -186,6 +186,23 @@ same tools, same personas. The local brain speaks with your cloned voice
 `deploy/voices/`), and can give personas their own clips via
 `TTS_VOICE_HAL9000=…` etc.
 
+## Web search
+
+With a search backend set in `.env`, the bot gets a `web_search` tool for news,
+sports, anything recent and facts it is unsure of. Without one the tool is not
+offered and it says it cannot look things up. Two backends:
+
+- `SEARXNG_URL=http://<host>:8080` — your own [SearXNG](https://docs.searxng.org).
+  Its JSON API is off by default: add `json` to `search.formats` in
+  `settings.yml`, or every search fails with a 403.
+- `BRAVE_API_KEY=…` — the Brave Search API; nothing to host.
+
+`npm run search -- "who won the F1 race"` checks the backend and prints what
+the bot would be given (the top `SEARCH_RESULTS`, default 5, trimmed to title,
+snippet, site and date). Only the query text leaves the machine — never audio
+or images — but with the local brain it is the one thing that does leave the
+LAN. A search adds a second or two of "thinking" face before the answer.
+
 ## Home Assistant tools
 
 `control_entity` acts on a device (on/off/toggle, brightness, thermostat

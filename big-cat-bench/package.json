@@ -13,6 +13,7 @@
     "check-local": "node src/check-local.js",
     "entities": "node src/ha.js",
     "lights": "node src/ha.js",
+    "search": "node src/search.js",
     "face": "node src/face-demo.js",
     "beep": "node src/beep.js"
   },

@@ -14,6 +14,9 @@ import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
 import { personaPrompt } from './persona.js';
 import { nowText } from './clock.js';
+import {
+  searchBackend, searchToolDeclarationsOpenAI, searchToolHandlers, searchPrompt,
+} from './search.js';
 import { float32ToWav, parseWav, resamplePcm16, SentenceSplitter } from './local-util.js';
 
 // ---- config ------------------------------------------------------------------
@@ -99,6 +102,7 @@ const faceToolOpenAI = {
 };
 const localToolHandlers = {
   ...toolHandlers,
+  ...searchToolHandlers,
   set_face: ({ face: name }) => {
     if (!FACES.includes(name)) return { error: `unknown face: ${name}` };
     face.setFace(name);
@@ -106,7 +110,8 @@ const localToolHandlers = {
     return { face: name, voice: currentVoice };
   },
 };
-const tools = [...toolDeclarationsOpenAI, faceToolOpenAI];
+const tools = [...toolDeclarationsOpenAI, ...searchToolDeclarationsOpenAI, faceToolOpenAI];
+console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'off — set SEARXNG_URL or BRAVE_API_KEY to enable'}`);
 
 // ---- system prompt (persona.md, then the same rules as index.js plus TTS) ----
 
@@ -131,7 +136,7 @@ const SYSTEM_PROMPT =
   'calls. Every message starts with a [Now: ...] line giving the current local ' +
   'date and time. The system adds it; the person did not say it. Use it for ' +
   'anything about the time, the date or how long ago something was, and do not ' +
-  'mention it otherwise.' + eventPrompt() + ' ' + haPrompt(entities);
+  'mention it otherwise.' + searchPrompt() + eventPrompt() + ' ' + haPrompt(entities);
 
 // ---- state -------------------------------------------------------------------
 
