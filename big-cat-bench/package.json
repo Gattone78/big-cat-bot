@@ -14,6 +14,7 @@
     "entities": "node src/ha.js",
     "lights": "node src/ha.js",
     "search": "node src/search.js",
+    "memory": "node src/memory.js",
     "face": "node src/face-demo.js",
     "beep": "node src/beep.js"
   },

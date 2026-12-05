@@ -17,6 +17,9 @@ import { nowText } from './clock.js';
 import {
   searchBackend, searchToolDeclarationsOpenAI, searchToolHandlers, searchPrompt,
 } from './search.js';
+import {
+  memoryCount, memoryPrompt, memoryToolDeclarationsOpenAI, memoryToolHandlers,
+} from './memory.js';
 import { float32ToWav, parseWav, resamplePcm16, SentenceSplitter } from './local-util.js';
 
 // ---- config ------------------------------------------------------------------
@@ -103,6 +106,7 @@ const faceToolOpenAI = {
 const localToolHandlers = {
   ...toolHandlers,
   ...searchToolHandlers,
+  ...memoryToolHandlers,
   set_face: ({ face: name }) => {
     if (!FACES.includes(name)) return { error: `unknown face: ${name}` };
     face.setFace(name);
@@ -110,7 +114,8 @@ const localToolHandlers = {
     return { face: name, voice: currentVoice };
   },
 };
-const tools = [...toolDeclarationsOpenAI, ...searchToolDeclarationsOpenAI, faceToolOpenAI];
+const tools = [...toolDeclarationsOpenAI, ...searchToolDeclarationsOpenAI, ...memoryToolDeclarationsOpenAI, faceToolOpenAI];
+console.log(`[memory] ${memoryCount()} notes remembered`);
 console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'off — set SEARXNG_URL or BRAVE_API_KEY to enable'}`);
 
 // ---- system prompt (persona.md, then the same rules as index.js plus TTS) ----
@@ -118,7 +123,8 @@ console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'of
 const entities = await listEntities();
 console.log(`[ha] ${entities.length} controllable entities known`);
 
-const SYSTEM_PROMPT =
+// Everything but the memory notes, which can change mid-run.
+const BASE_PROMPT =
   personaPrompt() + '\n\n# Your body and tools\n\n' +
   (VIDEO_SOURCE === 'none'
     ? 'You hear through a mic but have no camera right now; if asked what you ' +
@@ -435,7 +441,7 @@ function remember(userText, reply) {
  */
 async function respond(turn, userContent, timings, live) {
   const messages = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: BASE_PROMPT + memoryPrompt() },
     ...history,
     // The clock rides on the newest message only (history stores the bare
     // text), so the long system prompt + history prefix stays cacheable.

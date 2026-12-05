@@ -11,6 +11,9 @@ import { nowText } from './clock.js';
 import {
   searchBackend, searchToolDeclarations, searchToolHandlers, searchPrompt,
 } from './search.js';
+import {
+  memoryCount, memoryPrompt, memoryToolDeclarations, memoryToolHandlers,
+} from './memory.js';
 import { startMic, startCamera, Player } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 
@@ -25,6 +28,7 @@ const player = AUDIO_OUT === 'ffplay' ? new Player() : null;
 const face = startFaceServer();
 if (AUDIO_OUT === 'face') console.log('[audio] playing through the face page — open it and click once to enable sound');
 console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'off — set SEARXNG_URL or BRAVE_API_KEY to enable'}`);
+console.log(`[memory] ${memoryCount()} notes remembered`);
 const PERSONA = personaPrompt();   // read once; buildConfig runs on every reconnect
 let botLine = '';          // accumulates output transcription for the caption
 let lastLevelAt = 0;
@@ -117,8 +121,8 @@ async function buildConfig() {
       'call it with "jasper" to return to normal when the topic passes. Do not ' +
       'announce the face change; just do it. ' +
       `This session opened on ${nowText()}; call get_time for the current time ` +
-      'or date instead of working it out from that.' + searchPrompt() + ' ' + haPrompt(entities),
-    tools: [{ functionDeclarations: [...toolDeclarations, ...searchToolDeclarations, ...faceToolDeclarations, ...clockToolDeclarations] }],
+      'or date instead of working it out from that.' + searchPrompt() + ' ' + haPrompt(entities) + memoryPrompt(),
+    tools: [{ functionDeclarations: [...toolDeclarations, ...searchToolDeclarations, ...memoryToolDeclarations, ...faceToolDeclarations, ...clockToolDeclarations] }],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     // Ask the server for a resumable handle; pass it back on reconnect.
@@ -207,7 +211,7 @@ async function handleMessage(msg) {
     face.state('thinking');
     const functionResponses = [];
     for (const fc of msg.toolCall.functionCalls) {
-      const handler = toolHandlers[fc.name] ?? searchToolHandlers[fc.name] ?? faceToolHandlers[fc.name];
+      const handler = toolHandlers[fc.name] ?? searchToolHandlers[fc.name] ?? memoryToolHandlers[fc.name] ?? faceToolHandlers[fc.name];
       let response;
       try {
         response = handler ? await handler(fc.args ?? {}) : { error: `unknown tool ${fc.name}` };

@@ -1,2 +1,5 @@
 node_modules/
 .env
+# what the bot has been told to remember
+memory.json
+memory.json.*

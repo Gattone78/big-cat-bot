@@ -186,6 +186,22 @@ same tools, same personas. The local brain speaks with your cloned voice
 `deploy/voices/`), and can give personas their own clips via
 `TTS_VOICE_HAL9000=…` etc.
 
+## Memory
+
+The bot keeps a short list of notes that survives restarts: tell it "remember
+that Sam takes his coffee black" and it calls `remember`; "forget that" calls
+`forget`. It may also save a lasting fact someone mentions about themselves or
+the household without being asked. The notes sit in the system prompt, so it
+simply knows them next time.
+
+They live in `memory.json` (git-ignored; `MEMORY_FILE` to move it), capped at
+`MEMORY_MAX_NOTES` (default 60) notes of up to 240 characters. It is plain
+JSON: `npm run memory` prints it, and you can edit or delete it by hand while
+the bot is stopped. The prompt tells the bot not to store secrets (passwords,
+door codes), but the file is unencrypted and anything said near the mic could
+end up in it, so check it now and then. The rolling conversation itself
+(`HISTORY_TURNS`) is still forgotten on restart; only the notes persist.
+
 ## Web search
 
 With a search backend set in `.env`, the bot gets a `web_search` tool for news,
