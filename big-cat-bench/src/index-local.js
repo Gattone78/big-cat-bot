@@ -12,6 +12,7 @@ import {
 import { startMic, startCamera } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
+import { personaPrompt } from './persona.js';
 import { float32ToWav, parseWav, resamplePcm16, SentenceSplitter } from './local-util.js';
 
 // ---- config ------------------------------------------------------------------
@@ -106,18 +107,17 @@ const localToolHandlers = {
 };
 const tools = [...toolDeclarationsOpenAI, faceToolOpenAI];
 
-// ---- system prompt (same text as index.js, plus TTS plain-text rule) ---------
+// ---- system prompt (persona.md, then the same rules as index.js plus TTS) ----
 
 const entities = await listEntities();
 console.log(`[ha] ${entities.length} controllable entities known`);
 
 const SYSTEM_PROMPT =
+  personaPrompt() + '\n\n# Your body and tools\n\n' +
   (VIDEO_SOURCE === 'none'
-    ? 'You are a compact, friendly home assistant robot. You hear through a mic ' +
-      'but have no camera right now; if asked what you see, say so. '
-    : 'You are a compact, friendly home assistant robot on a desk. You can see ' +
-      'through a webcam and hear through a mic. ') +
-  'Keep spoken replies short. ' +
+    ? 'You hear through a mic but have no camera right now; if asked what you ' +
+      'see, say so. '
+    : 'You can see through a webcam and hear through a mic. ') +
   'Your face is shown on a display and can morph between personas: call set_face ' +
   'when the conversation topic clearly fits one (see the tool description), and ' +
   'call it with "jasper" to return to normal when the topic passes. Do not ' +

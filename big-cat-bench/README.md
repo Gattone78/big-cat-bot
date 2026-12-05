@@ -62,6 +62,11 @@ eye — space/AI), `terminator` (chrome skull — security/action), `r2d2`
 (astromech dome — Star Wars/tinkering). Each persona maps the same states onto
 its own anatomy (HAL's glow breathes, the skull's jaw talks, R2's lights flicker).
 
+Who Jasper *is* — name, character, how he talks, example exchanges — lives in
+[`persona.md`](persona.md). Both brains read it at startup and put it at the
+top of the system prompt, so edit it and restart to change his personality.
+Set `PERSONA_FILE` in `.env` to use a different file.
+
 Jasper is drawn with three.js (an npm dependency, served by the face server —
 no internet needed). A browser without WebGL shows `pepper` as the default instead.
 
@@ -153,7 +158,7 @@ is a plain Node process on this machine — no k8s dependency.
 **Env vars** (see `.env.example`): `STT_URL`, `STT_MODEL`, `LLM_URL`,
 `LLM_MODEL`, `TTS_URL`, `TTS_API`, `TTS_VOICE`, `TTS_VOICE_MODE`,
 `TTS_EXAGGERATION`, `VAD_SILENCE_MS` (silence that ends a turn, default 400),
-`VAD_THRESHOLD`, `HISTORY_TURNS`, plus the usual `MIC_SOURCE` /
+`VAD_THRESHOLD`, `HISTORY_TURNS`, `PERSONA_FILE`, plus the usual `MIC_SOURCE` /
 `AUDIO_DEVICE` / `VIDEO_DEVICE` / `VIDEO_FPS` / `FACE_PORT` / `HA_URL` /
 `HA_TOKEN`.
 

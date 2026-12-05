@@ -6,6 +6,7 @@
 import 'dotenv/config';
 import { GoogleGenAI, Modality, Type } from '@google/genai';
 import { listEntities, haPrompt, toolDeclarations, toolHandlers } from './ha.js';
+import { personaPrompt } from './persona.js';
 import { startMic, startCamera, Player } from './media.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 
@@ -19,6 +20,7 @@ const AUDIO_OUT = process.env.AUDIO_OUT ?? 'face';   // 'face' (browser) or 'ffp
 const player = AUDIO_OUT === 'ffplay' ? new Player() : null;
 const face = startFaceServer();
 if (AUDIO_OUT === 'face') console.log('[audio] playing through the face page — open it and click once to enable sound');
+const PERSONA = personaPrompt();   // read once; buildConfig runs on every reconnect
 let botLine = '';          // accumulates output transcription for the caption
 let lastLevelAt = 0;
 let turnAudioBytes = 0, turnAudioChunks = 0;
@@ -92,8 +94,8 @@ async function buildConfig() {
       voiceConfig: { prebuiltVoiceConfig: { voiceName: FACE_VOICES[currentFace] } },
     },
     systemInstruction:
-      'You are a compact, friendly home assistant robot on a desk. You can see ' +
-      'through a webcam and hear through a mic. Keep spoken replies short. ' +
+      PERSONA + '\n\n# Your body and tools\n\n' +
+      'You can see through a webcam and hear through a mic. ' +
       'Your face is shown on a display and can morph between personas: call set_face ' +
       'when the conversation topic clearly fits one (see the tool description), and ' +
       'call it with "jasper" to return to normal when the topic passes. Do not ' +
