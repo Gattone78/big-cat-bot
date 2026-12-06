@@ -1,6 +1,8 @@
 # big-cat-bot — Perception Triggers (design notes)
 
-Status: **not built.** This records how to make the bot react to what it sees
+Status: **step 2 (vision trigger) is built** — `VISION_WATCH_S`, see "Camera
+watch" in the bench README; it also attaches the bot's own camera frame to
+house events. Steps 1, 3 and 4 are not built. This records how to make the bot react to what it sees
 and hears on its own, and trigger things in Home Assistant as a result, so the
 work can be picked up later without rediscovering the shape of it.
 

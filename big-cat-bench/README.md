@@ -184,6 +184,32 @@ flight — the bot always finishes, and you speak once it's idle. After every
 turn a latency line prints:
 `[latency] vad=… stt=… llm_first_token=… tts_first_audio=… total=…`.
 
+**Wake word:** the local brain only answers speech that names it — "Jasper,
+turn off the kitchen lights" or "what time is it, Jasper". It never stops
+listening: every utterance is still transcribed, and what is not addressed to
+it is logged as `[heard] …`, left unanswered, and kept for a few minutes (the
+last six utterances) so that "Jasper, what do you think?" has the room talk as
+context. After it answers, the conversation stays open for `WAKE_WINDOW_S`
+(default 15) seconds from the end of its voice, so follow-ups and interruptions
+need no name. `WAKE_WORD` is a comma-separated list — the name plus whisper's
+misspellings of it (default `jasper,jaspar,jesper,casper`; add any you see in
+`[heard]` lines). Set `WAKE_WORD=` (blank) to turn it off. The match is on the
+transcript, so the name anywhere in a sentence wakes it, including talk *about*
+Jasper. The Gemini brain (`npm start`) has no wake word.
+
+**Seen, heard, acted on — but not said.** With a wake word the bot speaks only
+to someone who addressed it. Everything else keeps running: house events
+(`HA_WATCH`) and camera checks (`VISION_WATCH_S`) still reach the model, which
+may act on them with the Home Assistant tools when `HA_WATCH_INSTRUCTIONS` /
+`VISION_WATCH_INSTRUCTIONS` say to, and room talk does not interrupt that.
+Instead of announcing, it keeps a one-line note (logged as `[noted] …` or
+`[seen] …`; the last ten, up to 30 minutes old) and has them to hand the next
+time it is woken: it answers "Jasper, what happened?" from them and is told to
+volunteer anything urgent. Set `SPEAK_UNPROMPTED=on` to get spoken
+announcements back; with no wake word that is the default. Note that a silent
+bot does not announce a smoke alarm either — keep real alerts in Home
+Assistant, or turn this on.
+
 **Switching brains:** `npm start` = Gemini, `npm run local` = local. Same face,
 same tools, same personas. The local brain speaks with your cloned voice
 (`TTS_VOICE=<clip>.wav`, `TTS_VOICE_MODE=clone` — clips live in
@@ -257,6 +283,36 @@ caused itself are ignored, and each entity is rate-limited by
 few, meaningful entities: every event costs an LLM turn, and a chatty sensor
 (power, temperature) will keep the bot busy. The Gemini brain (`npm start`)
 does not subscribe to events.
+
+## Camera watch (`VISION_WATCH_S`, local brain)
+
+The bot looks when someone talks to it (the newest frame rides along with
+what they said), when a house event fires (same), and on its own, asleep or
+awake: every `VISION_WATCH_S` seconds (default 20; blank or 0 turns it off) the newest frame is reduced to a 32×24 grayscale thumbnail and
+compared with the last frame the model was shown. When more than
+`VISION_WATCH_THRESHOLD` percent of the picture has changed (default 4;
+overall brightness drift is ignored) the frame goes to the model as a
+`[Camera check]` turn:
+
+- it acts with the Home Assistant tools, only when
+  `VISION_WATCH_INSTRUCTIONS` says to ("when someone sits down at the desk and
+  the office light is off, turn it on");
+- it keeps a one-line note, logged as `[seen] …`, which it is handed the next
+  time someone addresses it, so "Jasper, what have you seen?" has an answer;
+- with `SPEAK_UNPROMPTED=on` it may instead say a sentence or two about it.
+
+A static room costs no model calls. Checks wait for idle and never interrupt a
+conversation, house events go first, and after it acts on or speaks about the
+view it does not check again for `VISION_WATCH_COOLDOWN_S` (default 120) and
+then takes the view as it is as the new normal (the same after it acts) — so a light it switched on
+does not set it off again. Raise the threshold if `[seen]` lines appear for
+nothing; lower it if it misses things.
+
+With `VIDEO_SOURCE=face` it can only watch while a face page is open in the
+foreground with the camera allowed. A camera that looks unprompted is a
+different thing from one that looks when asked: frames stay on the LAN with
+the local brain, but tell the people in view. The Gemini brain does not do
+this.
 
 ## Adding a tool
 

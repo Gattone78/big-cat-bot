@@ -123,6 +123,58 @@ export class SentenceSplitter {
   }
 }
 
+/**
+ * Decoded image ({ data: RGBA bytes, width, height }, as jpeg-js returns it)
+ * -> small grayscale thumbnail (Uint8Array of tw*th block averages). Averaging
+ * whole blocks keeps sensor noise out of the comparison below.
+ */
+export function grayThumb({ data, width, height }, tw = 32, th = 24) {
+  const sum = new Float64Array(tw * th);
+  const n = new Uint32Array(tw * th);
+  for (let y = 0; y < height; y++) {
+    const row = Math.min(th - 1, Math.floor((y * th) / height)) * tw;
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const cell = row + Math.min(tw - 1, Math.floor((x * tw) / width));
+      sum[cell] += data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+      n[cell]++;
+    }
+  }
+  const out = new Uint8Array(tw * th);
+  for (let c = 0; c < out.length; c++) out[c] = n[c] ? Math.round(sum[c] / n[c]) : 0;
+  return out;
+}
+
+/**
+ * How much of the view differs between two thumbnails: the percentage of
+ * cells (0..100) whose brightness moved by more than `cellDelta` gray levels.
+ * Each thumbnail's own average is taken out first, so the camera's exposure
+ * drifting or a cloud passing does not count as a change, while a person
+ * walking into one part of the picture does.
+ */
+export function thumbDiff(a, b, cellDelta = 16) {
+  if (!a || !b || a.length !== b.length) return 100;
+  const mean = (t) => t.reduce((s, v) => s + v, 0) / t.length;
+  const ma = mean(a), mb = mean(b);
+  let changed = 0;
+  for (let i = 0; i < a.length; i++) if (Math.abs((a[i] - ma) - (b[i] - mb)) > cellDelta) changed++;
+  return (changed * 100) / a.length;
+}
+
+/**
+ * Wake-word test on a transcript. `words` is a comma-separated list: the name
+ * and the ways the speech recogniser tends to spell it ("jasper,jaspar,casper").
+ * Returns a function (text) => boolean, or null when the list is empty (wake
+ * word off). Matches whole words only, any case, with an optional possessive.
+ */
+export function wakeMatcher(words) {
+  const list = (words ?? '').split(',').map((w) => w.trim()).filter(Boolean);
+  if (!list.length) return null;
+  const alt = list.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')).join('|');
+  const re = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alt})(?:['’]s)?(?![\\p{L}\\p{N}])`, 'iu');
+  return (text) => re.test(text ?? '');
+}
+
 // An outright request to change face ("turn into the terminator", "go back to
 // normal"). The local brain acts on these itself instead of trusting the model
 // to make the tool call. Returns a face name or null.

@@ -21,8 +21,10 @@ import {
   memoryCount, memoryPrompt, memoryToolDeclarationsOpenAI, memoryToolHandlers,
 } from './memory.js';
 import {
-  float32ToWav, parseWav, resamplePcm16, SentenceSplitter, requestedFace,
+  float32ToWav, parseWav, resamplePcm16, SentenceSplitter, requestedFace, wakeMatcher,
+  grayThumb, thumbDiff,
 } from './local-util.js';
+import jpegJs from 'jpeg-js';
 
 // ---- config ------------------------------------------------------------------
 
@@ -68,6 +70,35 @@ const BARGE_IN = (process.env.BARGE_IN ?? 'on') !== 'off';
 const VAD_SPEAKING_THRESHOLD = MIC_SOURCE === 'face'
   ? Number(process.env.VAD_THRESHOLD ?? 0.5)
   : Number(process.env.VAD_SPEAKING_THRESHOLD ?? 0.85);
+// Wake word: the bot hears everything but only answers speech that names it.
+// A comma-separated list — the name plus the ways whisper tends to spell it.
+// Once it has answered, the conversation stays open for WAKE_WINDOW_S after
+// its voice stops, so follow-ups need no name. WAKE_WORD= (blank) turns the
+// wake word off: every utterance is taken as addressed to the bot.
+// House events are unaffected either way.
+const WAKE_WORDS = process.env.WAKE_WORD ?? 'jasper,jaspar,jesper,casper';
+const heardWake = wakeMatcher(WAKE_WORDS);
+const WAKE_WINDOW_MS = Number(process.env.WAKE_WINDOW_S ?? 15) * 1000;
+// Room talk heard while asleep is kept briefly and handed to the model as
+// context the next time someone addresses it ("Jasper, what do you think?").
+const OVERHEARD_MAX = 6;
+const OVERHEARD_MAX_AGE_MS = 180_000;
+// Camera watch: look on his own, awake or not. Every VISION_WATCH_S seconds
+// (default 20; blank or 0 = off) the newest frame is checked and, when the view has
+// changed over more than VISION_WATCH_THRESHOLD percent of the picture, shown to the model, which says something, acts, or just notes it.
+const VISION_WATCH_S = VIDEO_SOURCE === 'none' ? 0 : Number(process.env.VISION_WATCH_S ?? 20);
+const VISION_WATCH_THRESHOLD = Number(process.env.VISION_WATCH_THRESHOLD || 4);
+const VISION_WATCH_COOLDOWN_MS = Number(process.env.VISION_WATCH_COOLDOWN_S || 120) * 1000;
+const VISION_WATCH_INSTRUCTIONS = (process.env.VISION_WATCH_INSTRUCTIONS ?? '').trim();
+const FRAME_MAX_AGE_MS = 15_000;      // older than this is not "what I see now"
+const LOOK_MAX_AGE_MS = 30_000;       // a camera check that waited this long is stale
+const NOTES_MAX = 10;
+const NOTES_MAX_AGE_MS = 1_800_000;
+// Does the bot speak without being spoken to (house-event announcements,
+// remarks on what the camera shows)? Off by default with a wake word: it
+// still sees, hears and acts on the house all the time, but it only talks to
+// someone who addressed it. What it would have said is kept as a note.
+const SPEAK_UNPROMPTED = (process.env.SPEAK_UNPROMPTED || (heardWake ? 'off' : 'on')) === 'on';
 const ECHO_TAIL_MS = 800;       // how long after the last audio slice the guard holds
 const HISTORY_TURNS = Number(process.env.HISTORY_TURNS ?? 8);
 const VIDEO_FPS = Number(process.env.VIDEO_FPS ?? 1);
@@ -150,7 +181,45 @@ const BASE_PROMPT =
   'calls. Every message starts with a [Now: ...] line giving the current local ' +
   'date and time. The system adds it; the person did not say it. Use it for ' +
   'anything about the time, the date or how long ago something was, and do not ' +
-  'mention it otherwise.' + searchPrompt() + eventPrompt() + ' ' + haPrompt(entities);
+  'mention it otherwise.' +
+  (heardWake
+    ? ' You are always listening, but people only talk to you after saying your ' +
+      'name, so everything you are given as a person\'s message was meant for ' +
+      'you. A message may start with an [Overheard ...] line: things said in the ' +
+      'room earlier that were not addressed to you. The system adds it. Use it ' +
+      'silently, and only when it helps answer what you are now asked: never ' +
+      'answer the overheard talk itself, and never say that you overheard ' +
+      'something or mention this line.'
+    : '') +
+  (VISION_WATCH_S
+    ? ' A message that starts with [Camera check] is not a person speaking: the ' +
+      'system is showing you what your camera sees because the view changed. ' +
+      'Nobody asked you anything. ' +
+      (SPEAK_UNPROMPTED
+        ? 'If what you see is worth telling the people in the room (a safety ' +
+          'matter, or something the standing instructions name) say it in one or ' +
+          'two short sentences. Otherwise reply with SKIP, a dash and one short ' +
+          'plain line noting what you see, like "SKIP - someone sat down at the ' +
+          'desk". That line is never spoken; it is your own note. People simply ' +
+          'being in the room, moving about or working are not worth saying ' +
+          'aloud. Only call tools for a camera check when the standing ' +
+          'instructions say to.'
+        : 'Nothing you write in reply to it is spoken; you only speak when ' +
+          'someone addresses you. Only call tools for a camera check when the ' +
+          'standing instructions say to. Then reply with one short plain line ' +
+          'noting what you see and anything you did, like "someone sat down at ' +
+          'the desk", or with exactly SKIP if nothing is worth noting.') +
+      (VISION_WATCH_INSTRUCTIONS ? ` Standing instructions for camera checks: ${VISION_WATCH_INSTRUCTIONS}` : '')
+    : '') +
+  (VISION_WATCH_S || !SPEAK_UNPROMPTED
+    ? ' A person\'s message may start with a [While nobody was talking to you ' +
+      '...] line: your own notes on house events and camera checks, added by ' +
+      'the system. If a note is something they would urgently want to know (a ' +
+      'safety matter, someone at the door moments ago) tell them briefly along ' +
+      'with your answer. Otherwise use the notes only when asked what happened ' +
+      'or what you saw, and do not bring them up.'
+    : '') +
+  searchPrompt() + eventPrompt({ silent: !SPEAK_UNPROMPTED }) + ' ' + haPrompt(entities);
 
 // ---- state -------------------------------------------------------------------
 
@@ -163,7 +232,24 @@ let audioActiveUntil = 0;        // wall-clock ms: bot audio audible until then
 let utteranceDuringBotAudio = false;
 const spokenLog = [];            // recent bot sentences, for self-echo detection
 
+let awakeUntil = 0;              // wall-clock ms: follow-ups need no wake word until then
+const overheard = [];            // [{ text, at }] room talk heard while asleep
+
 const botAudible = () => Date.now() < audioActiveUntil;
+// Is speech starting right now meant for the bot? Always, without a wake word;
+// otherwise while a conversation turn is in flight or its window is still open.
+const engaged = () => !heardWake || activeTurn?.talk === true || Date.now() < awakeUntil;
+
+function overhear(text) {
+  overheard.push({ text, at: Date.now() });
+  while (overheard.length > OVERHEARD_MAX) overheard.shift();
+}
+/** The recent room talk as one context line (and forget it), or null. */
+function takeOverheard() {
+  const recent = overheard.splice(0).filter((o) => Date.now() - o.at < OVERHEARD_MAX_AGE_MS);
+  if (!recent.length) return null;
+  return `[Overheard in the room before you were addressed, not said to you: ${recent.map((o) => `"${o.text}"`).join(' / ')}]`;
+}
 
 /** True when a transcript is mostly words the bot itself just spoke. */
 function looksLikeEcho(text) {
@@ -288,6 +374,7 @@ function createSpeaker(turn, timings) {
       const slice = pcm.subarray(off, Math.min(off + SLICE_BYTES, pcm.length));
       if (!timings.ttsFirstAudio) {
         timings.ttsFirstAudio = performance.now();
+        turn.spoke = true;
         face.state('speaking');
         vad.setThreshold(VAD_SPEAKING_THRESHOLD); // echo guard while we're audible
       }
@@ -367,11 +454,16 @@ function abortTurn() {
 }
 
 let discardUtterance = false;    // BARGE_IN=off: this utterance is being ignored
+let passiveUtterance = false;    // wake word: heard while asleep, not (yet) for the bot
 
 function onSpeechStart() {
   utteranceDuringBotAudio = botAudible(); // remember for the echo filter
   discardUtterance = !BARGE_IN && (activeTurn !== null || botAudible());
   if (discardUtterance) return;   // barge-in off: let the bot finish, drop this
+  // Asleep: room talk must not cut off a house-event announcement or light up
+  // the face. Keep listening; onSpeechEnd looks for the wake word.
+  passiveUtterance = !engaged();
+  if (passiveUtterance) return;
   if (activeTurn) {       // barge-in: kill LLM + TTS in flight, silence the face
     abortTurn();
     face.flush();
@@ -387,26 +479,49 @@ async function onSpeechEnd(audioF32, { vadMs }) {
     console.log('[barge-in off] ignored speech during the bot\'s turn');
     return;
   }
-  abortTurn();
-  const turn = { ac: new AbortController() };
-  activeTurn = turn;
+  const passive = passiveUtterance;
+  passiveUtterance = false;
+  const duringBotAudio = utteranceDuringBotAudio; // the next utterance may overwrite it
   const tSpeechEnd = performance.now();
-  face.state('thinking');
+  const takeTurn = () => {
+    abortTurn();
+    const t = { ac: new AbortController(), talk: true };
+    activeTurn = t;
+    face.state('thinking');
+    return t;
+  };
+  // A passive utterance is transcribed off to the side: it is no turn, so a
+  // house event can still run (and speak) while we find out who it was for.
+  let turn = passive ? null : takeTurn();
+  const drop = () => { if (turn) finishTurn(turn); };
 
   const timings = {};
   let text;
   try {
-    text = await transcribe(audioF32, turn.ac.signal);
+    text = await transcribe(audioF32, turn?.ac.signal);
   } catch (e) {
-    if (!turn.ac.signal.aborted) console.error('[stt]', e.message);
-    return finishTurn(turn);
+    if (!turn?.ac.signal.aborted) console.error('[stt]', e.message);
+    return drop();
   }
   timings.sttDone = performance.now();
   const clean = (text ?? '').trim();
-  if (clean.length < 2 || /^[\p{P}\s]+$/u.test(clean)) return finishTurn(turn); // noise / empty
-  if (utteranceDuringBotAudio && looksLikeEcho(clean)) {
+  if (clean.length < 2 || /^[\p{P}\s]+$/u.test(clean)) return drop(); // noise / empty
+  if (duringBotAudio && looksLikeEcho(clean)) {
     console.log(`[echo] ignored own voice: ${clean}`);
-    return finishTurn(turn);
+    return drop();
+  }
+  if (passive) {
+    if (!heardWake(clean)) {
+      console.log(`[heard] ${clean}`);
+      overhear(clean);
+      return;
+    }
+    // Named: wake up. This wins over whatever is in flight, like a barge-in.
+    console.log('[wake] heard the wake word');
+    turn = takeTurn();
+    face.flush();
+    audioActiveUntil = 0;
+    vad.setThreshold(VAD_THRESHOLD);
   }
   console.log(`You: ${clean}`);
 
@@ -417,18 +532,15 @@ async function onSpeechEnd(audioF32, { vadMs }) {
     console.log(`[face] asked for ${askedFace}`);
     localToolHandlers.set_face({ face: askedFace });
   }
-  const userContent = [{
+  const background = [takeOverheard(), takeNotes()].filter(Boolean).join('\n');
+  const userContent = [...(background ? [{ type: 'text', text: background }] : []), {
     type: 'text',
     text: askedFace
       ? `${clean}\n[Your face has just been switched to ${askedFace}, as asked. Do not call set_face for this; answer briefly in that face's manner.]`
       : clean,
   }];
-  if (latestJpeg && Date.now() - latestJpegAt < 15_000) {
-    userContent.push({
-      type: 'image_url',
-      image_url: { url: `data:image/jpeg;base64,${latestJpeg.toString('base64')}` },
-    });
-  }
+  const jpeg = freshFrame();
+  if (jpeg) userContent.push(imagePart(jpeg));
 
   const reply = await respond(turn, userContent, timings, true);
   if (turn.ac.signal.aborted) return; // barge-in already reset the face
@@ -457,9 +569,10 @@ function remember(userText, reply) {
  * One LLM turn: tool hops, then speech. Returns the full reply text.
  * live=true streams each sentence to TTS as it forms (a person is waiting);
  * live=false holds the reply until it is complete, so a house event the model
- * answers with SKIP is never spoken.
+ * answers with SKIP is never spoken; speak=false never speaks it at all (the
+ * bot only talks when addressed) and the caller keeps the reply as a note.
  */
-async function respond(turn, userContent, timings, live) {
+async function respond(turn, userContent, timings, live, speak = true) {
   const messages = [
     { role: 'system', content: BASE_PROMPT + memoryPrompt() },
     ...history,
@@ -480,7 +593,8 @@ async function respond(turn, userContent, timings, live) {
     for (let hop = 0; hop < MAX_TOOL_HOPS; hop++) {
       const r = await chatOnce(messages, turn, onToken, timings);
       if (!r.toolCalls.length) break;
-      face.state('thinking');
+      turn.acted = true;
+      if (speak) face.state('thinking');
       messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.toolCalls });
       for (const tc of r.toolCalls) {
         let out;
@@ -495,7 +609,7 @@ async function respond(turn, userContent, timings, live) {
         messages.push({ role: 'tool', tool_call_id: tc.id || tc.function.name, content: JSON.stringify(out) });
       }
     }
-    if (!live && !isSkip(fullReply)) for (const s of splitter.push(fullReply)) speaker.say(s);
+    if (!live && speak && !isSkip(fullReply)) for (const s of splitter.push(fullReply)) speaker.say(s);
     const rest = splitter.flush();
     if (rest) speaker.say(rest);
   } catch (e) {
@@ -505,25 +619,36 @@ async function respond(turn, userContent, timings, live) {
   return fullReply.trim();
 }
 
-// ---- house events (HA_WATCH) ---------------------------------------------------
+// ---- self-initiated turns: house events (HA_WATCH) and camera checks ----------
 // Watched Home Assistant state changes become turns of their own: the model
 // decides whether to mention the event (or SKIP it) and may act on it with the
-// HA tools. Events never interrupt a conversation — they wait for idle.
+// HA tools. Camera checks (VISION_WATCH_S) work the same way, on what the
+// camera sees. Neither interrupts a conversation — they wait for idle — and
+// neither needs the wake word.
 
 const EVENT_MAX_AGE_MS = 120_000;   // an event that waited this long is stale news
 const eventQueue = [];
 
-const isSkip = (reply) => /^\W*skip\W*$/i.test(reply);
+// SKIP, optionally followed by a private note ("SKIP - someone sat down").
+const isSkip = (reply) => /^\W*skip\b/i.test(reply);
+// The note in a reply: the text without a leading or trailing SKIP.
+const skipNote = (reply) => reply.replace(/^\W*skip\b\W*/i, '').replace(/\W*\bskip\W*$/i, '').trim();
+
+const clockTime = (d) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const freshFrame = () => (latestJpeg && Date.now() - latestJpegAt < FRAME_MAX_AGE_MS ? latestJpeg : null);
+const imagePart = (jpeg) => ({
+  type: 'image_url',
+  image_url: { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` },
+});
 
 function describeEvent(ev) {
-  const time = ev.at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   // event.* entities (doorbells, buttons) carry a timestamp as state; the
   // interesting part is the event_type attribute.
   const what = ev.entity_id.startsWith('event.')
     ? `fired${ev.event_type ? ` (${ev.event_type})` : ''}`
     : `changed from ${ev.from} to ${ev.to}`;
   const kind = ev.device_class ? `, ${ev.device_class} sensor` : '';
-  return `${ev.name} (${ev.entity_id}${kind}) ${what} at ${time}`;
+  return `${ev.name} (${ev.entity_id}${kind}) ${what} at ${clockTime(ev.at)}`;
 }
 
 function onHouseEvent(ev) {
@@ -533,31 +658,141 @@ function onHouseEvent(ev) {
   pumpEvents();
 }
 
+// The one consumer for everything self-initiated. House events go first; a
+// camera check only runs when none is waiting and nobody is mid-conversation.
 function pumpEvents() {
-  if (shuttingDown || activeTurn || botAudible() || !eventQueue.length) return;
-  const fresh = eventQueue.splice(0).filter((ev) => Date.now() - ev.at.getTime() < EVENT_MAX_AGE_MS);
-  if (fresh.length) handleHouseEvents(fresh).catch((e) => console.error('[event]', e));
+  if (shuttingDown || activeTurn || botAudible()) return;
+  if (eventQueue.length) {
+    const fresh = eventQueue.splice(0).filter((ev) => Date.now() - ev.at.getTime() < EVENT_MAX_AGE_MS);
+    if (fresh.length) { handleHouseEvents(fresh).catch((e) => console.error('[event]', e)); return; }
+  }
+  if (pendingLook && Date.now() >= awakeUntil) {
+    const look = pendingLook;
+    pendingLook = null;
+    if (Date.now() - look.at < LOOK_MAX_AGE_MS) handleLook(look).catch((e) => console.error('[camera]', e));
+  }
+}
+
+/**
+ * A turn nobody asked for. Spoken only when SPEAK_UNPROMPTED; otherwise the
+ * bot may act with its tools and the reply is kept as a note. Returns
+ * { reply, acted }, or null if someone addressing the bot cut it off.
+ */
+async function selfTurn(text, jpeg) {
+  const turn = { ac: new AbortController() };
+  activeTurn = turn;
+  if (SPEAK_UNPROMPTED) face.state('thinking');
+  const reply = await respond(turn, [{ type: 'text', text }, ...(jpeg ? [imagePart(jpeg)] : [])], {}, false, SPEAK_UNPROMPTED);
+  if (turn.ac.signal.aborted) return null; // someone addressed the bot; they win
+  finishTurn(turn);
+  return { reply, acted: turn.acted === true };
+}
+
+// Notes from self-initiated turns, handed to the model the next time someone
+// addresses it ("what happened while I was out?", "what did you see?").
+const notes = [];              // [{ text, at }]
+function addNote(text) {
+  const note = { text, at: Date.now() };
+  notes.push(note);
+  while (notes.length > NOTES_MAX) notes.shift();
+  return note;
+}
+/** The recent notes as one context line (and forget them), or null. */
+function takeNotes() {
+  const recent = notes.splice(0).filter((o) => Date.now() - o.at < NOTES_MAX_AGE_MS);
+  if (!recent.length) return null;
+  return `[While nobody was talking to you, your own notes: ${recent.map((o) => `${clockTime(new Date(o.at))} ${o.text}`).join(' / ')}]`;
 }
 
 async function handleHouseEvents(events) {
-  const turn = { ac: new AbortController() };
-  activeTurn = turn;
-  face.state('thinking');
-  const text = `[House event] ${events.map(describeEvent).join('; ')}`;
-  const reply = await respond(turn, [{ type: 'text', text }], {}, false);
-  if (turn.ac.signal.aborted) return; // someone started talking; they win
-  if (reply && !isSkip(reply)) {
-    console.log(`Bot: ${reply}`);
-    remember(text, reply);       // so "what was that?" has an answer
+  const jpeg = freshFrame();   // what the bot's own eyes see as it happens
+  const text = `[House event] ${events.map(describeEvent).join('; ')}` +
+    (jpeg ? ' [Attached: what your own camera sees right now. It may have nothing to do with the event.]' : '');
+  const r = await selfTurn(text, jpeg);
+  if (!r) return;
+  const skipped = !r.reply || isSkip(r.reply);
+  if (!SPEAK_UNPROMPTED) {
+    if (skipped) { console.log('[event] nothing worth noting'); return; }
+    console.log(`[noted] ${skipNote(r.reply)}`);
+    addNote(`House: ${skipNote(r.reply)}`);
+  } else if (!skipped) {
+    console.log(`Bot: ${r.reply}`);
+    remember(text, r.reply);     // so "what was that?" has an answer
   } else {
     console.log('[event] nothing worth saying');
   }
-  finishTurn(turn);
+}
+
+// ---- camera watch (VISION_WATCH_S) ---------------------------------------------
+// Every VISION_WATCH_S seconds the newest frame is compared, as a small
+// grayscale thumbnail, with the last frame the model was shown. Only a real
+// change in the view costs a model call; a static room costs nothing.
+
+let visionRef = null;          // thumbnail of the last frame the model saw
+let pendingLook = null;        // { jpeg, thumb, at, diff } waiting for idle
+let visionCooldownUntil = 0;   // after speaking or acting: no checks until then
+let lastSight = null;          // { text, at } the newest camera note, for the next check
+
+function noteSight(text) {
+  lastSight = { text, at: addNote(`Camera: ${text}`).at };
+}
+
+function visionTick() {
+  if (shuttingDown) return;
+  const jpeg = freshFrame();
+  if (!jpeg) return;           // no camera right now (face page closed?)
+  let thumb;
+  try { thumb = grayThumb(jpegJs.decode(jpeg, { useTArray: true, formatAsRGBA: true })); }
+  catch (e) { console.error('[camera]', e.message); return; }
+  if (Date.now() < visionCooldownUntil) {
+    // Just spoke or acted: let the view settle (a light we turned on changes
+    // the picture) and take it as the new normal instead of reacting to it.
+    visionRef = thumb;
+    return;
+  }
+  const diff = visionRef ? thumbDiff(visionRef, thumb) : 100;
+  if (diff < VISION_WATCH_THRESHOLD) return;
+  pendingLook = { jpeg, thumb, at: Date.now(), diff };
+  pumpEvents();
+}
+
+async function handleLook(look) {
+  const first = !visionRef;
+  const before = visionRef;
+  visionRef = look.thumb;
+  let text = first
+    ? `[Camera check] This is what your camera sees at ${clockTime(new Date(look.at))}.`
+    : `[Camera check] The view from your camera changed at ${clockTime(new Date(look.at))}.`;
+  if (lastSight) {
+    const mins = Math.round((Date.now() - lastSight.at) / 60000);
+    text += ` Look at the picture afresh and note what is in it now. For comparison only, ${mins} min ago, before the change, you noted: ${lastSight.text}`;
+  }
+  const r = await selfTurn(text, look.jpeg);
+  if (!r) { visionRef = before; return; }   // cut off: look again next tick
+  // Spoke or acted: pause the checks so the result (a light now on) is taken
+  // as the new normal rather than as another change.
+  if (r.acted) visionCooldownUntil = Date.now() + VISION_WATCH_COOLDOWN_MS;
+  const skipped = !r.reply || isSkip(r.reply);
+  if (SPEAK_UNPROMPTED && !skipped) {
+    console.log(`[camera] view changed (${look.diff.toFixed(0)}% of the picture)`);
+    console.log(`Bot: ${r.reply}`);
+    remember(text, r.reply);
+    noteSight(`(said aloud) ${r.reply}`);
+    visionCooldownUntil = Date.now() + VISION_WATCH_COOLDOWN_MS;
+  } else {
+    const note = skipNote(r.reply ?? '');
+    if (note) noteSight(note);
+    console.log(`[seen] (${look.diff.toFixed(0)}% changed) ${note || 'nothing worth noting'}`);
+  }
 }
 
 function finishTurn(turn) {
   if (activeTurn === turn) {
     activeTurn = null;
+    // The bot just answered someone: leave the conversation open for a while
+    // once its voice stops, so a follow-up needs no wake word. Self-initiated
+    // turns never open it — room talk after one stays room talk.
+    if (turn.talk && turn.spoke) awakeUntil = Math.max(Date.now(), audioActiveUntil) + WAKE_WINDOW_MS;
     face.state('idle');
     // hold the raised threshold until the speaker tail has faded, then relax
     setTimeout(() => { if (!activeTurn && !botAudible()) vad.setThreshold(VAD_THRESHOLD); }, ECHO_TAIL_MS);
@@ -588,9 +823,16 @@ if (VIDEO_SOURCE === 'face') console.log('[video] camera comes from the face pag
 // once the bot is idle and its own audio has faded.
 const stopWatch = watchEvents(onHouseEvent);
 const eventTimer = setInterval(pumpEvents, 2000);
+const visionTimer = VISION_WATCH_S ? setInterval(visionTick, VISION_WATCH_S * 1000) : null;
+console.log(VISION_WATCH_S
+  ? `[camera] watching on its own: a look every ${VISION_WATCH_S}s when more than ${VISION_WATCH_THRESHOLD}% of the view has changed`
+  : '[camera] not watching on its own — it only looks when spoken to or on a house event (set VISION_WATCH_S to change)');
 
 face.state('idle');
 console.log(`[local] brain up — stt=${STT_URL} llm=${LLM_URL} (${LLM_MODEL}) tts=${TTS_URL} (${TTS_API}, ${TTS_VOICE_MODE}:${TTS_VOICE})`);
+console.log(heardWake
+  ? `[wake] wake word on (${WAKE_WORDS}) — say it to talk; follow-ups stay open ${WAKE_WINDOW_MS / 1000}s. ${SPEAK_UNPROMPTED ? 'House events are still announced.' : 'It never speaks unprompted: house events and camera checks are acted on and noted silently.'}`
+  : '[wake] wake word off — every utterance is answered');
 console.log('[local] talking. Try: "what do you see?", "turn off the hall bathroom light" or "how warm is it in here?".');
 
 function shutdown() {
@@ -600,6 +842,7 @@ function shutdown() {
   abortTurn();
   stopWatch();
   clearInterval(eventTimer);
+  clearInterval(visionTimer);
   vad.close();
   stopMic();
   stopCam();
