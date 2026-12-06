@@ -245,9 +245,22 @@ const WATCH_COOLDOWN_MS = Number(process.env.HA_WATCH_COOLDOWN_S || 30) * 1000;
 export const watchPatterns = WATCH;
 
 /** The event part of the system prompt (local brain), or '' when not watching. */
-export function eventPrompt() {
+export function eventPrompt({ silent = false } = {}) {
   if (!WATCH.length) return '';
   const extra = (process.env.HA_WATCH_INSTRUCTIONS ?? '').trim();
+  // silent: the bot only speaks when addressed, so an event can be acted on
+  // and noted but never announced.
+  if (silent) {
+    return (
+      ' A message that starts with [House event] is not a person speaking: it is ' +
+      'a sensor change reported by Home Assistant. Nothing you write in reply to ' +
+      'it is spoken; you only speak when someone addresses you. Only call tools ' +
+      'for a house event when the standing instructions say to. Then reply with ' +
+      'one short plain line noting what happened and anything you did, or with ' +
+      'exactly SKIP if it is not worth noting.' +
+      (extra ? ` Standing instructions for house events: ${extra}` : '')
+    );
+  }
   return (
     ' A message that starts with [House event] is not a person speaking: it is ' +
     'a sensor change reported by Home Assistant. If it is worth telling the ' +
