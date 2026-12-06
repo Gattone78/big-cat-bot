@@ -21,7 +21,7 @@ import {
   memoryCount, memoryPrompt, memoryToolDeclarationsOpenAI, memoryToolHandlers,
 } from './memory.js';
 import {
-  float32ToWav, parseWav, resamplePcm16, SentenceSplitter, requestedFace, wakeMatcher,
+  float32ToWav, parseWav, resamplePcm16, SentenceSplitter, requestedFace, wakeMatcher, isDismissal,
   grayThumb, thumbDiff, bracketStripper,
 } from './local-util.js';
 import jpegJs from 'jpeg-js';
@@ -78,7 +78,7 @@ const VAD_SPEAKING_THRESHOLD = MIC_SOURCE === 'face'
 // House events are unaffected either way.
 const WAKE_WORDS = process.env.WAKE_WORD ?? 'jasper,jaspar,jesper,casper';
 const heardWake = wakeMatcher(WAKE_WORDS);
-const WAKE_WINDOW_MS = Number(process.env.WAKE_WINDOW_S ?? 15) * 1000;
+const WAKE_WINDOW_MS = Number(process.env.WAKE_WINDOW_S ?? 8) * 1000;
 // Room talk heard while asleep is kept briefly and handed to the model as
 // context the next time someone addresses it ("Jasper, what do you think?").
 const OVERHEARD_MAX = 6;
@@ -539,6 +539,15 @@ async function onSpeechEnd(audioF32, { vadMs }) {
     console.log(`[echo] ignored own voice: ${clean}`);
     return drop();
   }
+  // "That's all", "never mind", "go to sleep": stop listening for follow-ups
+  // now, without a reply.
+  if (heardWake && isDismissal(clean, WAKE_WORDS) && (!passive || heardWake(clean))) {
+    console.log(`[sleep] ${clean}`);
+    awakeUntil = 0;
+    if (!turn) return;         // was asleep anyway
+    face.caption('user', clean);
+    return finishTurn(turn);
+  }
   if (passive) {
     if (!heardWake(clean)) {
       console.log(`[heard] ${clean}`);
@@ -825,7 +834,10 @@ function finishTurn(turn) {
     // once its voice stops, so a follow-up needs no wake word. Self-initiated
     // turns never open it — room talk after one stays room talk.
     if (turn.talk && turn.spoke) awakeUntil = Math.max(Date.now(), audioActiveUntil) + WAKE_WINDOW_MS;
-    face.state('idle');
+    // Show that it is still listening for a follow-up, and when it stops.
+    const open = heardWake ? awakeUntil - Date.now() : 0;
+    face.state(open > 0 ? 'listening' : 'idle');
+    if (open > 0) setTimeout(() => { if (!activeTurn && Date.now() >= awakeUntil) face.state('idle'); }, open + 50);
     // hold the raised threshold until the speaker tail has faded, then relax
     setTimeout(() => { if (!activeTurn && !botAudible()) vad.setThreshold(VAD_THRESHOLD); }, ECHO_TAIL_MS);
   }
