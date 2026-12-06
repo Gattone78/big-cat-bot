@@ -99,6 +99,16 @@ const NOTES_MAX_AGE_MS = 1_800_000;
 // still sees, hears and acts on the house all the time, but it only talks to
 // someone who addressed it. What it would have said is kept as a note.
 const SPEAK_UNPROMPTED = (process.env.SPEAK_UNPROMPTED || (heardWake ? 'off' : 'on')) === 'on';
+// Give up on a GPU service that stops answering, so a frozen one costs a
+// sentence or a turn instead of leaving the bot stuck mid-turn for good.
+// Each covers one whole request, body included.
+const STT_TIMEOUT_MS = Number(process.env.STT_TIMEOUT_S || 20) * 1000;
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_S || 90) * 1000;
+const TTS_TIMEOUT_MS = Number(process.env.TTS_TIMEOUT_S || 20) * 1000;
+/** A signal that fires on `signal` (if any) or after `ms`, whichever is first. */
+const withTimeout = (signal, ms) => (signal
+  ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
+  : AbortSignal.timeout(ms));
 const ECHO_TAIL_MS = 800;       // how long after the last audio slice the guard holds
 const HISTORY_TURNS = Number(process.env.HISTORY_TURNS ?? 8);
 const VIDEO_FPS = Number(process.env.VIDEO_FPS ?? 1);
@@ -267,7 +277,7 @@ async function transcribe(audioF32, signal) {
   const fd = new FormData();
   fd.append('file', new Blob([float32ToWav(audioF32, 16000)], { type: 'audio/wav' }), 'utterance.wav');
   fd.append('model', STT_MODEL);
-  const res = await fetch(`${STT_URL}/v1/audio/transcriptions`, { method: 'POST', body: fd, signal });
+  const res = await fetch(`${STT_URL}/v1/audio/transcriptions`, { method: 'POST', body: fd, signal: withTimeout(signal, STT_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`STT ${res.status}: ${await res.text()}`);
   return (await res.json()).text ?? '';
 }
@@ -278,7 +288,7 @@ async function chatOnce(messages, turn, onToken, timings) {
   const res = await fetch(`${LLM_URL}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    signal: turn.ac.signal,
+    signal: withTimeout(turn.ac.signal, LLM_TIMEOUT_MS),
     body: JSON.stringify({ model: LLM_MODEL, messages, tools, stream: true, temperature: 0.6 }),
   });
   if (!res.ok) throw new Error(`LLM ${res.status}: ${await res.text()}`);
@@ -433,7 +443,7 @@ function createSpeaker(turn, timings) {
       spokenLog.push(sentence);
       while (spokenLog.length > 24) spokenLog.shift();
       timings.ttsRequestAt ??= performance.now();
-      const promise = fetchTts(sentence, turn.ac.signal);
+      const promise = fetchTts(sentence, withTimeout(turn.ac.signal, TTS_TIMEOUT_MS));
       // A barge-in aborts the turn and the pump bails without consuming the
       // rest of the queue; observe every rejection here or the AbortError
       // becomes an unhandled rejection and kills the process.
