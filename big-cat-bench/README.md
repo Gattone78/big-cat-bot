@@ -190,8 +190,11 @@ listening: every utterance is still transcribed, and what is not addressed to
 it is logged as `[heard] …`, left unanswered, and kept for a few minutes (the
 last six utterances) so that "Jasper, what do you think?" has the room talk as
 context. After it answers, the conversation stays open for `WAKE_WINDOW_S`
-(default 15) seconds from the end of its voice, so follow-ups and interruptions
-need no name. `WAKE_WORD` is a comma-separated list — the name plus whisper's
+(default 8) seconds from the end of its voice, so follow-ups need no name; the
+face shows its listening state for as long as that lasts. Each answer reopens
+the window, so to end a conversation either stay quiet for that long or say
+"that's all", "never mind", "thanks", "go to sleep" or "stop listening", which
+closes it at once without a reply. `WAKE_WORD` is a comma-separated list — the name plus whisper's
 misspellings of it (default `jasper,jaspar,jesper,casper`; add any you see in
 `[heard]` lines). Set `WAKE_WORD=` (blank) to turn it off. The match is on the
 transcript, so the name anywhere in a sentence wakes it, including talk *about*

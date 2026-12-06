@@ -195,6 +195,22 @@ export function wakeMatcher(words) {
   return (text) => re.test(text ?? '');
 }
 
+// "That's all", "never mind", "go to sleep": the person is done talking to the
+// bot, so it should stop taking what it hears as meant for it. Only short
+// utterances count; a long sentence that happens to contain "never mind" is
+// conversation. `wakeWords` (comma-separated) are ignored in the count, so
+// "thanks, Jasper" is as good as "thanks".
+const DISMISS = /\b(?:that(?:'s|’s| is| will be| would be|s) (?:all|it|everything|enough)|never ?mind|go (?:back )?to sleep|stop listening|you can (?:stop|go)(?: now)?|good ?(?:bye|night)|bye(?: bye)?|be quiet|shut up|stop talking|i(?:'m|’m| am) (?:done|finished)|we(?:'re|’re| are) (?:done|finished)|dismissed|go away)\b/i;
+const DISMISS_WHOLE = /^(?:(?:ok|okay|alright|all right|hey) )?(?:stop|quiet|enough|thanks|thank you|thanks a lot|thank you very much|cancel|sleep)$/i;
+export function isDismissal(text, wakeWords = '') {
+  const names = new Set(wakeWords.toLowerCase().split(',').map((w) => w.trim()).filter(Boolean));
+  const words = (text ?? '').toLowerCase().replace(/[.!?,;:"]+/g, ' ').split(/\s+/)
+    .filter((w) => w && !names.has(w));
+  if (!words.length || words.length > 7) return false;
+  const t = words.join(' ');
+  return DISMISS_WHOLE.test(t) || DISMISS.test(t);
+}
+
 // An outright request to change face ("turn into the terminator", "go back to
 // normal"). The local brain acts on these itself instead of trusting the model
 // to make the tool call. Returns a face name or null.
