@@ -162,6 +162,26 @@ export function thumbDiff(a, b, cellDelta = 16) {
 }
 
 /**
+ * Removes [bracketed] spans from streamed text. The system talks to the model
+ * in bracketed lines ([Now: ...], [House event] ...) and a small model
+ * sometimes parrots them back; nothing in square brackets is ever meant to be
+ * spoken. Returns a function (chunk) => chunk without the bracketed parts; an
+ * unclosed bracket swallows the rest of the reply.
+ */
+export function bracketStripper() {
+  let depth = 0;
+  return (chunk) => {
+    let out = '';
+    for (const ch of chunk) {
+      if (ch === '[') depth++;
+      else if (ch === ']') { if (depth) depth--; }
+      else if (!depth) out += ch;
+    }
+    return out;
+  };
+}
+
+/**
  * Wake-word test on a transcript. `words` is a comma-separated list: the name
  * and the ways the speech recogniser tends to spell it ("jasper,jaspar,casper").
  * Returns a function (text) => boolean, or null when the list is empty (wake
