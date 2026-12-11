@@ -1,0 +1,77 @@
+const escape = (s) => Array.from(s, (c) => '.*+?^$()[]{}|\\'.includes(c) ? '\\' + c : c).join('');
+const light = /\b(?:lamps?|lights?|bulbs?)\b/i;
+const cover = /\b(?:shades?|blinds?|curtains?|covers?)\b/i;
+const commands = /(?:\band (?:then |also )?|\bthen |[;?] *|\b(?:can|could|would) you )\b(?:turn|switch|set|dim|brighten|open|close|raise|lower|toggle|stop)\b/i;
+
+export function parseDeviceStatus(utterance, wakeWords = '') {
+  let text = utterance.trim();
+  for (const name of String(wakeWords).split(',').map((n) => n.trim()).filter(Boolean)) text = text.replace(new RegExp('^' + escape(name) + '\\b[ ,.!:-]*', 'i'), '');
+  if (commands.test(text)) return null;
+  text = text.replace(/^(?:please\s+)?(?:can|could|would) you (?:tell me|check) (?:if |whether )?/i, '')
+    .replace(/^(?:please\s+)?(?:tell me|check) (?:if |whether )?/i, '')
+    .replace(/[\s?.!]+$/, '').replace(/\s+(?:right now|currently|at the moment|please)$/i, '');
+  const about = /^(?:what(?:'s| is| are) (?:the )?|tell me the )(brightness|position|state|status)(?: level)? (?:of|for) (.+)$/i.exec(text);
+  const how = /^how (bright|open|closed|far (?:up|down)) (?:is|are) (.+)$/i.exec(text);
+  const binary = /^(?:is|are) (.+?) (?:currently )?(still )?(on(?: or off)?|off(?: or on)?|open(?: or closed)?|closed(?: or open)?|opening|closing|up|down)$/i.exec(text)
+    ?? /^(.+?) (?:is|are) (?:still )?(on|off|open|closed|opening|closing|up|down)$/i.exec(text);
+  const plainStatus = /^(?:what(?:'s| is| are) (?:the )?)?(.+?) (status|brightness|position)$/i.exec(text);
+  const query = (about?.[2] ?? how?.[2] ?? binary?.[1] ?? plainStatus?.[1])?.replace(/^(?:the|my) /i, '').trim();
+  if (!query) return null;
+  const field = (about?.[1] ?? how?.[1] ?? plainStatus?.[2] ?? '').toLowerCase();
+  const expected = binary?.at(-1) ?? '';
+  let domain = light.test(query) || /^light\./i.test(query) ? 'light' : cover.test(query) || /^cover\./i.test(query) ? 'cover' : null;
+  if (!domain && /^(?:bright|brightness)$/.test(field)) domain = 'light';
+  if (!domain && /^(?:position|open|closed|far )/.test(field)) return null; // could be a door/window rather than a shade
+  if (!domain) return null;
+  if (expected && (domain === 'light') !== /^(?:on|off)/i.test(expected)) return null;
+  return { query, domain, includeLevel: /bright|position|open|closed|far/.test(field) || domain === 'cover' };
+}
+
+const terms = (s) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((word) =>
+  /^(?:lights|lamps|bulbs|shades|blinds|curtains|covers)$/.test(word) ? word.slice(0,-1) : word);
+export function findDeviceMatches(states, intent, inventory) {
+  const candidates = states.filter((s) => s.entity_id.startsWith(intent.domain + '.'));
+  const q = intent.query.toLowerCase();
+  const exact = candidates.find((s) => s.entity_id === q);
+  if (exact) return [exact];
+  const words = terms(q);
+  if (!words.length || /^[a-z]+\.[a-z0-9_]+$/i.test(q)) return [];
+  const names = new Map(inventory.map((e) => [e.entity_id,e.name]));
+  const synonyms = new Set(intent.domain === 'light' ? ['light','lamp','bulb'] : ['shade','blind','curtain','cover']);
+  const specific = words.filter((w) => !synonyms.has(w) && !['a','the','of','in','at','all','any','my'].includes(w));
+  return candidates.filter((s) => {
+    const keys = terms([s.entity_id.split('.').slice(1).join('.'),s.attributes?.friendly_name,names.get(s.entity_id)].filter(Boolean).join(' '));
+    return specific.every((w) => keys.includes(w));
+  }).map((s) => ({...s, statusName: names.get(s.entity_id) ?? s.attributes?.friendly_name ?? s.entity_id}));
+}
+
+export async function answerDeviceStatus(intent, read) {
+  try {
+    const matches = await read(intent);
+    if (!matches.length) return "I couldn't find that device in Home Assistant. Which device did you mean?";
+    if (matches.length > 1) {
+      const labels = matches.slice(0, 3).map((s) => s.statusName ?? s.attributes?.friendly_name ?? s.entity_id);
+      return 'I found more than one match: ' + labels.join(', ') + (matches.length > 3 ? ', and others' : '') + '. Which room or device did you mean?';
+    }
+    const [{ state, attributes = {} }] = matches;
+    if (intent.domain === 'light') {
+      if (state === 'off') return 'Home Assistant reports it is off.';
+      if (state !== 'on') return 'Home Assistant cannot confirm whether it is on right now.';
+      const brightness = attributes.brightness;
+      if (intent.includeLevel) {
+        if (!Number.isFinite(brightness) || brightness < 0 || brightness > 255) return 'It is on, but Home Assistant is not reporting a brightness level.';
+        const pct = brightness === 255 ? 100 : Math.min(99, Math.round(brightness * 100 / 255));
+        return 'Home Assistant reports it is on at ' + pct + ' percent brightness.';
+      }
+      return 'Home Assistant reports it is on.';
+    }
+    if (state === 'opening' || state === 'closing') return 'Home Assistant reports it is ' + state + '.';
+    if (state !== 'open' && state !== 'closed') return 'Home Assistant cannot confirm the shade position right now.';
+    const position = attributes.current_position;
+    if (!Number.isFinite(position) || position < 0 || position > 100) return 'Home Assistant reports it is ' + state + ', but is not reporting a position.';
+    if ((position === 0 && state === 'open') || (position > 0 && state === 'closed')) return 'Home Assistant is reporting conflicting shade readings. I cannot confirm the position yet.';
+    return 'Home Assistant reports it is ' + (position === 0 ? 'closed.' : (position === 100 ? 'fully open.' : position + ' percent open.'));
+  } catch {
+    return "I couldn't check Home Assistant just now, so I don't know the current state.";
+  }
+}

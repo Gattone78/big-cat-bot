@@ -1,0 +1,72 @@
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus } from './device-status.js';
+
+const entry = (entity_id, state, attributes = {}) => ({entity_id,state,attributes});
+const answer = (q, matches) => answerDeviceStatus(parseDeviceStatus(q, 'jasper,jaspar'), async () => matches);
+test('status turns are separated from device commands', () => {
+  assert.deepEqual(parseDeviceStatus('Jasper, how bright are the living room lights?', 'jasper,jaspar'),
+    {query:'living room lights',domain:'light',includeLevel:true});
+  assert.equal(parseDeviceStatus('What is the position of the shades?').domain,'cover');
+  assert.equal(parseDeviceStatus('Are the office blinds closed?').domain,'cover');
+  assert.equal(parseDeviceStatus('Are the kitchen lights on?').domain,'light');
+  for (const q of ['Turn the kitchen lights on', 'Can you turn the kitchen lights on?', 'Are the lights off? Turn them on.', 'How bright are the lights and then turn them off?', 'Is the door open?', 'What is the weather?']) {
+    assert.equal(parseDeviceStatus(q),null,q);
+  }
+});
+test('same-name lights clarify; room prefix and entity ID disambiguate', () => {
+  const states = [entry('light.main_1','off',{friendly_name:'Main lights'}), entry('light.main_2','on',{friendly_name:'Main lights'}), entry('switch.kitchen','on')];
+  const names = [{entity_id:'light.main_1',name:'Kitchen Main Lights'},{entity_id:'light.main_2',name:'Office Main Lights'}];
+  assert.equal(findDeviceMatches(states,parseDeviceStatus('Are the main lights on?'),names).length,2);
+  assert.equal(findDeviceMatches(states,parseDeviceStatus('Are the main lights in the kitchen on?'),names)[0].entity_id,'light.main_1');
+  assert.equal(findDeviceMatches(states,parseDeviceStatus('Is light.main_2 on?'),names)[0].entity_id,'light.main_2');
+});
+test('live reading on every turn, including off with old brightness', async () => {
+  let reads=0;
+  const reader=async () => ++reads===1 ? [entry('light.lamp','on',{brightness:64})] : [entry('light.lamp','off',{brightness:255})];
+  const intent=parseDeviceStatus('How bright is the lamp?');
+  assert.match(await answerDeviceStatus(intent,reader),/25 percent/);
+  assert.match(await answerDeviceStatus(intent,reader),/off/);
+  assert.equal(reads,2);
+  assert.match(await answer('How bright is the lamp?',[entry('light.lamp','on',{brightness:254})]),/99 percent/);
+  assert.match(await answer('How bright is the lamp?',[entry('light.lamp','on',{})]),/not reporting/);
+});
+test('shade levels, moving, inconsistent, and unknown', async () => {
+  const q='Are the office shades open?';
+  for(const [state,position,expected] of [['open',100,/fully open/],['open',50,/50 percent open/],['closed',0,/closed/],['closing',50,/closing/],['closed',100,/conflicting/],['unknown',0,/cannot confirm/]]) {
+    assert.match(await answer(q,[entry('cover.office',state,{current_position:position})]),expected);
+  }
+});
+test('failed and ambiguous lookups cannot produce a guessed state', async () => {
+  assert.match(await answer('Is the lamp on?',[]),/couldn't find/);
+  assert.match(await answer('Is the lamp on?',[entry('light.a','on'),entry('light.b','off')]),/more than one/);
+  assert.match(await answerDeviceStatus(parseDeviceStatus('Is the lamp on?'),async()=>{throw Error('offline');}),/don't know/);
+});
+
+test('production read helper uses Home Assistant GET with no write fallback', async () => {
+  const { createServer } = await import('node:http');
+  const requests = [];
+  const server = createServer((req,res) => {
+    requests.push([req.method,req.url]);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify([entry('light.lamp',requests.length === 1 ? 'on' : 'off',{brightness:64})]));
+  });
+  await new Promise((resolve) => server.listen(0,'127.0.0.1',resolve));
+  const previous = {HA_URL:process.env.HA_URL,HA_TOKEN:process.env.HA_TOKEN};
+  try {
+    process.env.HA_URL = 'http://127.0.0.1:' + server.address().port;
+    process.env.HA_TOKEN = 'test-only';
+    const { readDeviceStatus, haPrompt } = await import('./ha.js');
+    const intent=parseDeviceStatus('How bright is the lamp?');
+    const read=(i)=>readDeviceStatus(i,[]);
+    assert.match(await answerDeviceStatus(intent,read),/25 percent/);
+    assert.match(await answerDeviceStatus(intent,read),/off/);
+    assert.deepEqual(requests,[['GET','/api/states'],['GET','/api/states']]);
+    assert.doesNotMatch(haPrompt([{entity_id:'light.lamp',name:'Lamp',state:'offline-marker'}]),/offline-marker/);
+  } finally {
+    for (const [k,v] of Object.entries(previous)) if(v===undefined) delete process.env[k]; else process.env[k]=v;
+    await new Promise((resolve)=>server.close(resolve));
+  }
+});
+
