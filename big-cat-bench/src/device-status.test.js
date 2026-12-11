@@ -1,7 +1,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus } from './device-status.js';
+import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus, resolveStatusFollowup } from './device-status.js';
 
 const entry = (entity_id, state, attributes = {}) => ({entity_id,state,attributes});
 const answer = (q, matches) => answerDeviceStatus(parseDeviceStatus(q, 'jasper,jaspar'), async () => matches);
@@ -86,5 +86,23 @@ test('the spoken backdoor status question never produces a guessed shade status'
     assert.match(await answerDeviceStatus(intent,async()=>matches),/more than one match/);
   }
   assert.equal(parseDeviceStatus('Hey Jasper, close the backdoor shades','jasper'),null);
+});
+
+
+test('a clarification answer re-reads the selected shade by exact entity id', async () => {
+  const intent=parseDeviceStatus("Hey Jasper, what's the status of the backdoor shades?",'jasper');
+  const left={...entry('cover.kitchen_left_back_door','closed',{current_position:0}),statusName:'Kitchen Left Back Door'};
+  const right={...entry('cover.kitchen_right_back_door','closed',{current_position:0}),statusName:'Kitchen Right Back Door'};
+  const pending={intent,matches:[left,right],expiresAt:5000};
+  const follow=resolveStatusFollowup('The kitchen left back door.',pending,4000);
+  assert.equal(follow?.query,left.entity_id);
+  assert.equal(resolveStatusFollowup('The left one.',pending,4000)?.query,left.entity_id);
+  assert.equal(resolveStatusFollowup('Close the left shade',pending,4000),null);
+  assert.equal(resolveStatusFollowup('The back door.',pending,4000),null);
+  assert.equal(resolveStatusFollowup('The left one.',pending,5001),null);
+  assert.match(await answerDeviceStatus(follow,async ({query}) => {
+     assert.equal(query,left.entity_id);
+     return [entry(query,'opening',{current_position:100})];
+  }),/100 percent open.*still marks it as opening/);
 });
 

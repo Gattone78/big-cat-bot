@@ -10,7 +10,7 @@ import {
   listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers, readDeviceStatus,
 } from './ha.js';
 import { startMic, startCamera } from './media.js';
-import { parseDeviceStatus, answerDeviceStatus } from './device-status.js';
+import { parseDeviceStatus, answerDeviceStatus, resolveStatusFollowup } from './device-status.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
 import { personaPrompt } from './persona.js';
@@ -241,6 +241,7 @@ const BASE_PROMPT =
 
 // ---- state -------------------------------------------------------------------
 
+let pendingDeviceStatus = null;
 const history = [];      // rolling [{role:'user'|'assistant', content}] pairs
 let latestJpeg = null;   // most recent webcam frame
 let latestJpegAt = 0;
@@ -545,6 +546,7 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   if (heardWake && isDismissal(clean, WAKE_WORDS) && (!passive || heardWake(clean))) {
     console.log(`[sleep] ${clean}`);
     awakeUntil = 0;
+    pendingDeviceStatus = null;
     if (!turn) return;         // was asleep anyway
     face.caption('user', clean);
     return finishTurn(turn);
@@ -581,15 +583,24 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   const jpeg = freshFrame();
   if (jpeg) userContent.push(imagePart(jpeg));
 
-  const status = parseDeviceStatus(clean, WAKE_WORDS);
+  const pending = pendingDeviceStatus;
+  pendingDeviceStatus = null;
+  const status = parseDeviceStatus(clean, WAKE_WORDS) ?? resolveStatusFollowup(clean, pending);
   let reply;
   if (status) {
-    reply = await answerDeviceStatus(status, (intent) => readDeviceStatus(intent, entities, turn.ac.signal));
+    let matches = [];
+    reply = await answerDeviceStatus(status, async (intent) => {
+      matches = await readDeviceStatus(intent, entities, turn.ac.signal);
+      return matches;
+    });
     if (turn.ac.signal.aborted) return;
     console.log('[ha-status] answered with live lookup or explicit unknown');
     const speaker = createSpeaker(turn, timings);
     speaker.say(reply);
     await speaker.end();
+    if (!turn.ac.signal.aborted && matches.length > 1) {
+      pendingDeviceStatus = { intent: status, matches, expiresAt: Math.max(Date.now(), audioActiveUntil) + 30000 };
+    }
   } else {
     reply = await respond(turn, userContent, timings, true);
   }

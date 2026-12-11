@@ -45,6 +45,19 @@ export function findDeviceMatches(states, intent, inventory) {
   }).map((s) => ({...s, statusName: names.get(s.entity_id) ?? s.attributes?.friendly_name ?? s.entity_id}));
 }
 
+// A short answer to a device clarification must select an offered entity,
+// never turn into a command or answer from the old snapshot.
+export function resolveStatusFollowup(utterance, pending, now = Date.now()) {
+  if (!pending || now >= pending.expiresAt) return null;
+  const query = utterance.trim().replace(/[\s.!?]+$/, '').replace(/^(?:the|my) /i, '')
+    .replace(/\s+(?:one|please)$/i, '').trim();
+  if (!/^[\p{L}\p{N} ._-]+$/u.test(query) || /\b(?:turn|switch|close|open|raise|lower|stop|set|dim|toggle|and|or)\b/i.test(query)) return null;
+  const names = pending.matches.map((s) => ({entity_id:s.entity_id,name:s.statusName ?? s.attributes?.friendly_name ?? ''}));
+  const matches = findDeviceMatches(pending.matches, { ...pending.intent, query }, names);
+  if (matches.length !== 1) return null;
+  return { ...pending.intent, query: matches[0].entity_id };
+}
+
 export async function answerDeviceStatus(intent, read) {
   try {
     const matches = await read(intent);
@@ -65,9 +78,11 @@ export async function answerDeviceStatus(intent, read) {
       }
       return 'Home Assistant reports it is on.';
     }
+    const position = attributes.current_position;
+    if (state === 'opening' && position === 100) return 'Home Assistant reports it is 100 percent open, but still marks it as opening.';
+    if (state === 'closing' && position === 0) return 'Home Assistant reports it is at 0 percent open, but still marks it as closing.';
     if (state === 'opening' || state === 'closing') return 'Home Assistant reports it is ' + state + '.';
     if (state !== 'open' && state !== 'closed') return 'Home Assistant cannot confirm the shade position right now.';
-    const position = attributes.current_position;
     if (!Number.isFinite(position) || position < 0 || position > 100) return 'Home Assistant reports it is ' + state + ', but is not reporting a position.';
     if ((position === 0 && state === 'open') || (position > 0 && state === 'closed')) return 'Home Assistant is reporting conflicting shade readings. I cannot confirm the position yet.';
     return 'Home Assistant reports it is ' + (position === 0 ? 'closed.' : (position === 100 ? 'fully open.' : position + ' percent open.'));
