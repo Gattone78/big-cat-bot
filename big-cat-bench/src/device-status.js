@@ -4,8 +4,8 @@ const cover = /\b(?:shades?|blinds?|curtains?|covers?)\b/i;
 const commands = /(?:\band (?:then |also )?|\bthen |[;?] *|\b(?:can|could|would) you )\b(?:turn|switch|set|dim|brighten|open|close|raise|lower|toggle|stop)\b/i;
 
 export function parseDeviceStatus(utterance, wakeWords = '') {
-  let text = utterance.trim();
-  for (const name of String(wakeWords).split(',').map((n) => n.trim()).filter(Boolean)) text = text.replace(new RegExp('^' + escape(name) + '\\b[ ,.!:-]*', 'i'), '');
+  let text = utterance.trim().replace(/\u2019/g, "'");
+  for (const name of String(wakeWords).split(',').map((n) => n.trim()).filter(Boolean)) text = text.replace(new RegExp('^(?:hey[ ,]+)?' + escape(name) + '\\b[ ,.!:-]*', 'i'), '');
   if (commands.test(text)) return null;
   text = text.replace(/^(?:please\s+)?(?:can|could|would) you (?:tell me|check) (?:if |whether )?/i, '')
     .replace(/^(?:please\s+)?(?:tell me|check) (?:if |whether )?/i, '')
@@ -27,7 +27,7 @@ export function parseDeviceStatus(utterance, wakeWords = '') {
   return { query, domain, includeLevel: /bright|position|open|closed|far/.test(field) || domain === 'cover' };
 }
 
-const terms = (s) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((word) =>
+const terms = (s) => s.toLowerCase().replace(/\bbackdoor\b/g, 'back door').split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((word) =>
   /^(?:lights|lamps|bulbs|shades|blinds|curtains|covers)$/.test(word) ? word.slice(0,-1) : word);
 export function findDeviceMatches(states, intent, inventory) {
   const candidates = states.filter((s) => s.entity_id.startsWith(intent.domain + '.'));

@@ -70,3 +70,21 @@ test('production read helper uses Home Assistant GET with no write fallback', as
   }
 });
 
+
+test('the spoken backdoor status question never produces a guessed shade status', async () => {
+  const intents = [
+    'Hey Jasper, what\u2019s the status of the backdoor shades?',
+    "Hey Jasper, what's the status of the backdoor shades?",
+    'Hey, Jasper, what is the status of the back door shades?',
+  ];
+  const states = ['left','middle','right'].map((side,i)=>entry('cover.kitchen_'+side+'_back_door',i?'closed':'opening',{current_position:i?0:100}));
+  for(const utterance of intents) {
+    const intent=parseDeviceStatus(utterance,'jasper,jaspar');
+    assert.equal(intent?.domain,'cover',utterance);
+    const matches=findDeviceMatches(states,intent,[]);
+    assert.equal(matches.length,3);
+    assert.match(await answerDeviceStatus(intent,async()=>matches),/more than one match/);
+  }
+  assert.equal(parseDeviceStatus('Hey Jasper, close the backdoor shades','jasper'),null);
+});
+
