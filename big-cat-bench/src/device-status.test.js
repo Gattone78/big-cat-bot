@@ -1,7 +1,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus, resolveStatusFollowup } from './device-status.js';
+import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand } from './device-status.js';
 
 const entry = (entity_id, state, attributes = {}) => ({entity_id,state,attributes});
 const answer = (q, matches) => answerDeviceStatus(parseDeviceStatus(q, 'jasper,jaspar'), async () => matches);
@@ -106,3 +106,74 @@ test('a clarification answer re-reads the selected shade by exact entity id', as
   }),/100 percent open.*still marks it as opening/);
 });
 
+
+test('only a clear shade command takes the direct action path', () => {
+  for(const utterance of ['Hey Jasper, open the fireplace shades.', 'Hey, Jasper, could you please open the fireplace shades?']) {
+    assert.deepEqual(parseShadeCommand(utterance,'jasper'),{query:'fireplace shades',domain:'cover',action:'turn_on'});
+  }
+  assert.equal(parseShadeCommand('Jasper, close my fireplace shades please','jasper')?.action,'turn_off');
+  for (const utterance of ['Are the fireplace shades open?', 'Why did they open the shades?', 'Open the shades and close the door', 'Open the garage cover', "Don't open the shades"]) {
+    assert.equal(parseShadeCommand(utterance,'jasper'),null,utterance);
+  }
+});
+
+test('named fireplace group command targets that group and never claims physical movement', async () => {
+  const group=entry('cover.fireplace_shades','opening',{friendly_name:'Fireplace Shades',supported_features:143,entity_id:['cover.left_fireplace','cover.right_fireplace']});
+  const left=entry('cover.left_fireplace','opening',{friendly_name:'Left Fireplace'});
+  const right=entry('cover.right_fireplace','open',{friendly_name:'Right Fireplace'});
+  const all=[group,left,right];
+  const inventory=all.map(s=>({entity_id:s.entity_id,name:s.attributes.friendly_name}));
+  const calls=[];
+  const control=async args=>{calls.push(args);return {state:'closed',current_position:0};};
+  const intent=parseShadeCommand('Hey Jasper, open the fireplace shades','jasper');
+  const read=async i=>findDeviceMatches(all,i,inventory);
+  assert.equal(await runShadeCommand(intent,read,inventory,control),'Home Assistant accepted the request to open Fireplace Shades.');
+  assert.match(await runShadeCommand(parseShadeCommand('Close the fireplace shades'),read,inventory,control),/accepted the request to close/);
+  assert.deepEqual(calls,[{entity_id:group.entity_id,action:'turn_on'},{entity_id:group.entity_id,action:'turn_off'}]);
+  const denied=async()=>{assert.fail('unexpected device write');};
+  assert.match(await runShadeCommand(intent,read,inventory.slice(0,1),denied),/can't safely control every shade/);
+  assert.match(await runShadeCommand(intent,async()=>[left,right],inventory,denied),/more than one match/);
+  assert.match(await runShadeCommand(intent,async()=>[{...left,state:'unavailable'}],inventory,denied),/can't safely control/);
+  assert.match(await runShadeCommand(intent,read,inventory,async()=>({error:'not allowed'})),/didn't confirm/);
+  assert.equal(await runShadeCommand(intent,read,inventory,denied,AbortSignal.abort()),null);
+});
+
+test('mock HA confirms per-shade read and POSTs only to the exact open and close services', async () => {
+  const {createServer}=await import('node:http');
+  const members=['cover.left_fireplace','cover.right_fireplace'];
+  const group=entry('cover.fireplace_shades','opening',{friendly_name:'Fireplace Shades',current_position:50,supported_features:143,entity_id:members});
+  const rows=[group,entry(members[0],'opening',{current_position:0,friendly_name:'Left'}),
+    entry(members[1],'open',{current_position:100,friendly_name:'Right'})];
+  const inventory=rows.map(s=>({entity_id:s.entity_id,name:s.attributes.friendly_name}));
+  const requests=[];
+  const server=createServer(async (req,res)=>{
+    let body='';
+    for await(const chunk of req) body+=chunk;
+    requests.push([req.method,req.url,body?JSON.parse(body):null]);
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify(req.url==='/api/states'?rows:req.method==='POST'?[]:group));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const previous={HA_URL:process.env.HA_URL,HA_TOKEN:process.env.HA_TOKEN};
+  try {
+    process.env.HA_URL='http://127.0.0.1:'+server.address().port;
+    process.env.HA_TOKEN='test-only';
+    const {readDeviceStatus,controlEntity}=await import('./ha.js?shade-tests');
+    const read=i=>readDeviceStatus(i,inventory);
+    const response=await answerDeviceStatus(parseDeviceStatus('Are the fireplace shades open?'),read);
+    assert.match(response,/Left: 0 percent open.*movement is unconfirmed/);
+    assert.match(response,/Right: it is fully open/);
+    assert.doesNotMatch(response,/50 percent/);
+    assert.deepEqual(requests,[['GET','/api/states',null]]);
+    for(const action of ['open','close']) {
+      assert.match(await runShadeCommand(parseShadeCommand(action+' the fireplace shades'),read,inventory,controlEntity),/accepted the request/);
+    }
+    assert.deepEqual(requests.filter(x=>x[0]==='POST'),[
+      ['POST','/api/services/cover/open_cover',{entity_id:group.entity_id}],
+      ['POST','/api/services/cover/close_cover',{entity_id:group.entity_id}],
+    ]);
+  } finally {
+    for (const [k,v] of Object.entries(previous)) if(v===undefined) delete process.env[k]; else process.env[k]=v;
+    await new Promise(resolve=>server.close(resolve));
+  }
+});

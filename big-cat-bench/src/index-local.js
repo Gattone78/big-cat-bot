@@ -7,10 +7,10 @@
 //   npm run local
 import 'dotenv/config';
 import {
-  listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers, readDeviceStatus,
+  listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers, readDeviceStatus, controlEntity,
 } from './ha.js';
 import { startMic, startCamera } from './media.js';
-import { parseDeviceStatus, answerDeviceStatus, resolveStatusFollowup } from './device-status.js';
+import { parseDeviceStatus, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand } from './device-status.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
 import { personaPrompt } from './persona.js';
@@ -587,7 +587,16 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   pendingDeviceStatus = null;
   const status = parseDeviceStatus(clean, WAKE_WORDS) ?? resolveStatusFollowup(clean, pending);
   let reply;
-  if (status) {
+  const shadeCommand = parseShadeCommand(clean, WAKE_WORDS);
+  if (shadeCommand) {
+    reply = await runShadeCommand(shadeCommand, (intent) => readDeviceStatus(intent, entities, turn.ac.signal),
+      entities, (args, signal) => controlEntity(args, { signal }), turn.ac.signal);
+    if (turn.ac.signal.aborted || !reply) return;
+    console.log('[ha-shade] handled direct shade command');
+    const speaker = createSpeaker(turn, timings);
+    speaker.say(reply);
+    await speaker.end();
+  } else if (status) {
     let matches = [];
     reply = await answerDeviceStatus(status, async (intent) => {
       matches = await readDeviceStatus(intent, entities, turn.ac.signal);

@@ -198,7 +198,7 @@ const ACTIONS = {
 };
 
 /** Act on one entity and return its state afterwards. */
-export async function controlEntity({ entity_id, action, value } = {}) {
+export async function controlEntity({ entity_id, action, value } = {}, { signal } = {}) {
   const domain = domainOf(entity_id);
   if (!CONTROL_DOMAINS.includes(domain) || !/^[a-z_]+\.[a-z0-9_]+$/.test(entity_id)) {
     return { error: `Not allowed to control: ${entity_id}` };
@@ -212,17 +212,32 @@ export async function controlEntity({ entity_id, action, value } = {}) {
     return { error: `${action} needs a numeric value` };
   }
   const [service, data] = spec.call(domain, value);
-  await ha(`/api/services/${service}`, 'POST', { entity_id, ...data });
+  await ha(`/api/services/${service}`, 'POST', { entity_id, ...data }, signal);
   // HA applies the service async; a short wait makes the read-back accurate.
   await new Promise((r) => setTimeout(r, 300));
-  return summarize(await ha(`/api/states/${entity_id}`));
+  return summarize(await ha(`/api/states/${entity_id}`, 'GET', undefined, signal));
 }
 
 /** Read a fresh light/cover snapshot; no service calls can happen here. */
 export async function readDeviceStatus(intent, entities, signal) {
   const deadline = AbortSignal.timeout(5000);
   const states = await ha('/api/states', 'GET', undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
-  return findDeviceMatches(states, intent, entities);
+  const matches = findDeviceMatches(states, intent, entities);
+  if (intent.domain !== 'cover' || matches.length !== 1) return matches;
+  const match = matches[0];
+  const group = match.attributes?.entity_id;
+  if (!Array.isArray(group) || group.length < 2 || !group.every(id => /^cover\.[a-z0-9_]+$/.test(id))) return matches;
+  const byId = new Map(states.map(s => [s.entity_id, s]));
+  const names = new Map(entities.map(e => [e.entity_id, e.name]));
+  const statusMembers = group.map((id) => {
+    const s = byId.get(id);
+    return {
+      label: names.get(id) ?? s?.attributes?.friendly_name ?? id,
+      state: s?.state ?? 'unavailable',
+      position: s?.attributes?.current_position,
+    };
+  });
+  return [{ ...match, statusMembers }];
 }
 
 /** Look up current state by exact entity_id or by words in the name. */

@@ -3,9 +3,14 @@ const light = /\b(?:lamps?|lights?|bulbs?)\b/i;
 const cover = /\b(?:shades?|blinds?|curtains?|covers?)\b/i;
 const commands = /(?:\band (?:then |also )?|\bthen |[;?] *|\b(?:can|could|would) you )\b(?:turn|switch|set|dim|brighten|open|close|raise|lower|toggle|stop)\b/i;
 
-export function parseDeviceStatus(utterance, wakeWords = '') {
+function stripWakeWord(utterance, wakeWords) {
   let text = utterance.trim().replace(/\u2019/g, "'");
   for (const name of String(wakeWords).split(',').map((n) => n.trim()).filter(Boolean)) text = text.replace(new RegExp('^(?:hey[ ,]+)?' + escape(name) + '\\b[ ,.!:-]*', 'i'), '');
+  return text.trim();
+}
+
+export function parseDeviceStatus(utterance, wakeWords = '') {
+  let text = stripWakeWord(utterance, wakeWords);
   if (commands.test(text)) return null;
   text = text.replace(/^(?:please\s+)?(?:can|could|would) you (?:tell me|check) (?:if |whether )?/i, '')
     .replace(/^(?:please\s+)?(?:tell me|check) (?:if |whether )?/i, '')
@@ -27,6 +32,50 @@ export function parseDeviceStatus(utterance, wakeWords = '') {
   return { query, domain, includeLevel: /bright|position|open|closed|far/.test(field) || domain === 'cover' };
 }
 
+// Handle direct, addressed window-cover commands outside the language model.
+export function parseShadeCommand(utterance, wakeWords = '') {
+  const text = stripWakeWord(utterance, wakeWords).replace(/[.!?]+$/, '').trim();
+  const m = /^(?:(?:can|could|would) you\s+)?(?:please\s+)?(open|close|raise|lower)\s+(.+?)(?:\s+please)?$/i.exec(text);
+  if (!m) return null;
+  const query = m[2].replace(/^(?:the|my|our)\s+/i, '').trim();
+  if (!cover.test(query) || /[;?!,]|\b(?:and|or|then|if|when|unless|not|except)\b/i.test(query)
+    || /\b(?:garage|gate|lock|shutter lock)\b/i.test(query)) return null;
+  return { query, domain: 'cover', action: /^(open|raise)$/i.test(m[1]) ? 'turn_on' : 'turn_off' };
+}
+
+export async function runShadeCommand(intent, read, inventory, control, signal) {
+  const opening = intent.action === 'turn_on';
+  const verb = opening ? 'open' : 'close';
+  try {
+    const matches = await read(intent);
+    if (!matches.length) return "I couldn't find that shade in Home Assistant. Which shade did you mean?";
+    if (matches.length !== 1) return 'I found more than one match: '
+      + matches.slice(0, 3).map(s => s.statusName ?? s.attributes?.friendly_name ?? s.entity_id).join(', ')
+      + '. Please tell me exactly which shade to ' + verb + '.';
+    const match = matches[0];
+    const label = match.statusName ?? match.attributes?.friendly_name ?? match.entity_id;
+    if (!inventory.some(e => e.entity_id === match.entity_id)
+      || /^(?:garage|gate|door|window)$/i.test(match.attributes?.device_class ?? '')
+      || !/^(?:open|closed|opening|closing)$/.test(match.state)) {
+      return "I can't safely control " + label + ' right now.';
+    }
+    const members = match.attributes?.entity_id;
+    if (Array.isArray(members) && members.some(id => !inventory.some(e => e.entity_id === id))) {
+      return "I can't safely control every shade in " + label + '.';
+    }
+    const flags = match.attributes?.supported_features;
+    if (Number.isInteger(flags) && !(flags & (opening ? 1 : 2))) {
+      return 'Home Assistant does not list ' + verb + ' as a supported command for ' + label + '.';
+    }
+    if (signal?.aborted) return null;
+    const result = await control({ entity_id: match.entity_id, action: intent.action }, signal);
+    if (!result || result.error) return "Home Assistant didn't confirm the " + verb + ' request for ' + label + '.';
+    return 'Home Assistant accepted the request to ' + verb + ' ' + label + '.';
+  } catch {
+    return "I couldn't confirm the " + verb + ' request with Home Assistant.';
+  }
+}
+
 const terms = (s) => s.toLowerCase().replace(/\bbackdoor\b/g, 'back door').split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((word) =>
   /^(?:lights|lamps|bulbs|shades|blinds|curtains|covers)$/.test(word) ? word.slice(0,-1) : word);
 export function findDeviceMatches(states, intent, inventory) {
@@ -37,6 +86,13 @@ export function findDeviceMatches(states, intent, inventory) {
   const words = terms(q);
   if (!words.length || /^[a-z]+\.[a-z0-9_]+$/i.test(q)) return [];
   const names = new Map(inventory.map((e) => [e.entity_id,e.name]));
+  const labelFor = (s) => names.get(s.entity_id) ?? s.attributes?.friendly_name ?? s.entity_id;
+  if (intent.domain === 'cover' && words.length > 1) {
+    const label = words.join(' ');
+    const labeled = candidates.filter((s) => [names.get(s.entity_id), s.attributes?.friendly_name]
+      .some((name) => name && terms(name).join(' ') === label));
+    if (labeled.length === 1) return [{ ...labeled[0], statusName: labelFor(labeled[0]) }];
+  }
   const synonyms = new Set(intent.domain === 'light' ? ['light','lamp','bulb'] : ['shade','blind','curtain','cover']);
   const specific = words.filter((w) => !synonyms.has(w) && !['a','the','of','in','at','all','any','my'].includes(w));
   return candidates.filter((s) => {
@@ -78,15 +134,36 @@ export async function answerDeviceStatus(intent, read) {
       }
       return 'Home Assistant reports it is on.';
     }
-    const position = attributes.current_position;
-    if (state === 'opening' && position === 100) return 'Home Assistant reports it is 100 percent open, but still marks it as opening.';
-    if (state === 'closing' && position === 0) return 'Home Assistant reports it is at 0 percent open, but still marks it as closing.';
-    if (state === 'opening' || state === 'closing') return 'Home Assistant reports it is ' + state + '.';
-    if (state !== 'open' && state !== 'closed') return 'Home Assistant cannot confirm the shade position right now.';
-    if (!Number.isFinite(position) || position < 0 || position > 100) return 'Home Assistant reports it is ' + state + ', but is not reporting a position.';
-    if ((position === 0 && state === 'open') || (position > 0 && state === 'closed')) return 'Home Assistant is reporting conflicting shade readings. I cannot confirm the position yet.';
-    return 'Home Assistant reports it is ' + (position === 0 ? 'closed.' : (position === 100 ? 'fully open.' : position + ' percent open.'));
+    const groupMembers = matches[0].statusMembers;
+    if (groupMembers?.length) {
+      const descriptions = groupMembers.slice(0, 6).map(({ label, state, position }) =>
+        label + ': ' + describeShade(state, position));
+      const extra = groupMembers.length > 6 ? ' Other shades are in the group.' : '';
+      return 'Home Assistant reports: ' + descriptions.join('; ') + '.' + extra;
+    }
+    return 'Home Assistant ' + (state === 'unavailable' || state === 'unknown'
+      ? 'cannot confirm the shade position right now.'
+      : 'reports ' + describeShade(state, attributes.current_position) + '.');
   } catch {
     return "I couldn't check Home Assistant just now, so I don't know the current state.";
   }
+}
+
+function describeShade(state, position) {
+  const valid = Number.isFinite(position) && position >= 0 && position <= 100;
+  const level = valid && (position === 0 ? 'closed' : position === 100 ? 'fully open' : position + ' percent open');
+  if (state === 'opening' || state === 'closing') {
+    if (!level) return 'marked as ' + state + ', position unavailable';
+    if (position === 0 || position === 100) {
+      const atEnd = position === 100 ? '100 percent open' : '0 percent open';
+      return atEnd + '; still marks it as ' + state + ', but movement is unconfirmed';
+    }
+    return level + ' and marked as ' + state;
+  }
+  if (state !== 'open' && state !== 'closed') return 'position unavailable';
+  if (!level) return 'it is ' + state + ', but is not reporting a position';
+  if ((position === 0 && state === 'open') || (position > 0 && state === 'closed')) {
+    return 'conflicting shade readings; position unconfirmed';
+  }
+  return 'it is ' + level;
 }
