@@ -19,10 +19,11 @@ export function parseDeviceStatus(utterance, wakeWords = '') {
   const how = /^how (bright|open|closed|far (?:up|down)) (?:is|are) (.+)$/i.exec(text);
   const binary = /^(?:is|are) (.+?) (?:currently )?(still )?(on(?: or off)?|off(?: or on)?|open(?: or closed)?|closed(?: or open)?|opening|closing|up|down)$/i.exec(text)
     ?? /^(.+?) (?:is|are) (?:still )?(on|off|open|closed|opening|closing|up|down)$/i.exec(text);
+  const lightLevel = /^(?:is|are) (.+?) (?:at|on) (?:(?:full|maximum) brightness|\d{1,3}\s*(?:percent|%)(?: brightness)?)$/i.exec(text);
   const plainStatus = /^(?:what(?:'s| is| are) (?:the )?)?(.+?) (status|brightness|position)$/i.exec(text);
-  const query = (about?.[2] ?? how?.[2] ?? binary?.[1] ?? plainStatus?.[1])?.replace(/^(?:the|my) /i, '').trim();
+  const query = (about?.[2] ?? how?.[2] ?? binary?.[1] ?? lightLevel?.[1] ?? plainStatus?.[1])?.replace(/^(?:the|my) /i, '').trim();
   if (!query) return null;
-  const field = (about?.[1] ?? how?.[1] ?? plainStatus?.[2] ?? '').toLowerCase();
+  const field = (about?.[1] ?? how?.[1] ?? plainStatus?.[2] ?? (lightLevel ? 'brightness' : '')).toLowerCase();
   const expected = binary?.at(-1) ?? '';
   let domain = light.test(query) || /^light\./i.test(query) ? 'light' : cover.test(query) || /^cover\./i.test(query) ? 'cover' : null;
   if (!domain && /^(?:bright|brightness)$/.test(field)) domain = 'light';
@@ -78,6 +79,72 @@ export async function runShadeCommand(intent, read, inventory, control, signal) 
 
 const terms = (s) => s.toLowerCase().replace(/\bbackdoor\b/g, 'back door').split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((word) =>
   /^(?:lights|lamps|bulbs|shades|blinds|curtains|covers)$/.test(word) ? word.slice(0,-1) : word);
+const lightWords = (s) => terms(s).filter(w => !['light','lamp','bulb','the','of','a','in','at','my','our'].includes(w));
+
+export function parseLightCommand(utterance, wakeWords = '') {
+  const text = stripWakeWord(utterance, wakeWords).replace(/[.!?]+$/, '').replace(/\s+please$/i, '').trim()
+    .replace(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?/i, '');
+  const leading = /^(?:turn|switch) (on|off) (.+)$/i.exec(text);
+  const trailing = /^(?:turn|switch) (.+) (on|off)$/i.exec(text);
+  const level = /^(?:set|dim|brighten) (.+?) (?:to|at) (\d{1,3})\s*(?:percent|%)$/i.exec(text);
+  const raw = leading?.[2] ?? trailing?.[1] ?? level?.[1];
+  const query = raw?.replace(/^(?:the|my|our)\s+/i, '').trim();
+  if (!query || !(light.test(query) || /^light\.[a-z0-9_]+$/i.test(query))
+    || /[;?!,]|\b(?:and|or|then|if|when|unless|not|except)\b/i.test(query)) return null;
+  const power = leading?.[1] ?? trailing?.[2];
+  return { domain: 'light', query, action: level ? 'set_brightness' : 'turn_' + power.toLowerCase(),
+    ...(level ? {value:Number(level[2])} : {}) };
+}
+
+function isNumberedLightFamily(matches, query) {
+  if (matches.length < 2 || matches.length > 6 || !/\b(?:lights|lamps|bulbs)\b/i.test(query)) return false;
+  const q = lightWords(query);
+  if (!q.length || q.some(w => /^(?:all|any|every|\d+)$/.test(w))) return false;
+  const names = matches.map(e => lightWords(e.statusName ?? e.attributes?.friendly_name ?? e.entity_id));
+  const numbers = names.map(w => w.at(-1));
+  if (numbers.some(n => !/^\d+$/.test(n ?? '')) || new Set(numbers).size !== names.length) return false;
+  const stem = names[0].slice(0,-1);
+  return q.every(w => stem.includes(w)) && names.every(w => w.slice(0,-1).join(' ') === stem.join(' '));
+}
+
+export async function runLightCommand(intent, read, inventory, control, signal) {
+  const { action, value } = intent;
+  if (action === 'set_brightness' && (!Number.isInteger(value) || value < 0 || value > 100)) {
+    return 'Please give me a brightness between 0 and 100 percent.';
+  }
+  try {
+    const matches = await read(intent);
+    if (!matches.length) return "I couldn't find that light in Home Assistant. Which light did you mean?";
+    const label = e => e.statusName ?? e.attributes?.friendly_name ?? e.entity_id;
+    if (matches.length > 1 && !isNumberedLightFamily(matches,intent.query)) {
+      return 'I found more than one match: ' + matches.slice(0,3).map(label).join(', ') + '. Which light did you mean?';
+    }
+    const allowed = new Set(inventory.filter(e => e.entity_id.startsWith('light.')).map(e => e.entity_id));
+    if (matches.some(e => !allowed.has(e.entity_id) || !/^(?:on|off)$/.test(e.state) ||
+      (Array.isArray(e.attributes?.entity_id) && e.attributes.entity_id.some(id => !allowed.has(id))))) {
+      return "I can't safely control every matched light right now.";
+    }
+    if (action === 'set_brightness' && matches.some(e => {
+      const modes = e.attributes?.supported_color_modes;
+      return !Array.isArray(modes) || !modes.some(m => ['brightness','color_temp','hs','xy','rgb','rgbw','rgbww','white'].includes(m));
+    })) {
+      return 'Home Assistant does not confirm brightness control for every matched light.';
+    }
+    const confirmed = [], unconfirmed = [];
+    for (const e of matches) {
+      if (signal?.aborted) return null;
+      try {
+        const args = {entity_id:e.entity_id,action,...(value !== undefined ? {value} : {})};
+        const r = await control(args,signal);
+        (r && !r.error ? confirmed : unconfirmed).push(label(e));
+      } catch { unconfirmed.push(label(e)); }
+    }
+    const what = action === 'set_brightness' ? 'set brightness to ' + value + ' percent' : action.replace('_',' ');
+    return (confirmed.length ? 'Home Assistant accepted the request to ' + what + ' for ' + confirmed.join(' and ') + '.' : '')
+      + (unconfirmed.length ? (confirmed.length ? ' ' : '') + 'I could not confirm the request for ' + unconfirmed.join(' and ') + '.' : '');
+  } catch { return "I couldn't confirm the light request with Home Assistant."; }
+}
+
 export function findDeviceMatches(states, intent, inventory) {
   const candidates = states.filter((s) => s.entity_id.startsWith(intent.domain + '.'));
   const q = intent.query.toLowerCase();
@@ -87,6 +154,12 @@ export function findDeviceMatches(states, intent, inventory) {
   if (!words.length || /^[a-z]+\.[a-z0-9_]+$/i.test(q)) return [];
   const names = new Map(inventory.map((e) => [e.entity_id,e.name]));
   const labelFor = (s) => names.get(s.entity_id) ?? s.attributes?.friendly_name ?? s.entity_id;
+  if (intent.domain === 'light') {
+    const label = lightWords(q).join(' ');
+    const labeled = label && candidates.filter(s => [names.get(s.entity_id),s.attributes?.friendly_name,s.entity_id.slice(6)]
+      .some(name => name && lightWords(name).join(' ') === label));
+    if (labeled?.length === 1) return [{ ...labeled[0], statusName: labelFor(labeled[0]) }];
+  }
   if (intent.domain === 'cover' && words.length > 1) {
     const label = words.join(' ');
     const labeled = candidates.filter((s) => [names.get(s.entity_id), s.attributes?.friendly_name]
@@ -118,21 +191,19 @@ export async function answerDeviceStatus(intent, read) {
   try {
     const matches = await read(intent);
     if (!matches.length) return "I couldn't find that device in Home Assistant. Which device did you mean?";
+    if (intent.domain === 'light' && isNumberedLightFamily(matches,intent.query)) {
+      return 'Home Assistant reports: ' + matches.map(s =>
+        (s.statusName ?? s.attributes?.friendly_name ?? s.entity_id) + ' is ' + describeLight(s.state,s.attributes?.brightness,intent.includeLevel)
+      ).join('; ') + '.';
+    }
     if (matches.length > 1) {
       const labels = matches.slice(0, 3).map((s) => s.statusName ?? s.attributes?.friendly_name ?? s.entity_id);
       return 'I found more than one match: ' + labels.join(', ') + (matches.length > 3 ? ', and others' : '') + '. Which room or device did you mean?';
     }
     const [{ state, attributes = {} }] = matches;
     if (intent.domain === 'light') {
-      if (state === 'off') return 'Home Assistant reports it is off.';
-      if (state !== 'on') return 'Home Assistant cannot confirm whether it is on right now.';
-      const brightness = attributes.brightness;
-      if (intent.includeLevel) {
-        if (!Number.isFinite(brightness) || brightness < 0 || brightness > 255) return 'It is on, but Home Assistant is not reporting a brightness level.';
-        const pct = brightness === 255 ? 100 : Math.min(99, Math.round(brightness * 100 / 255));
-        return 'Home Assistant reports it is on at ' + pct + ' percent brightness.';
-      }
-      return 'Home Assistant reports it is on.';
+      if (state !== 'on' && state !== 'off') return 'Home Assistant cannot confirm whether it is on right now.';
+      return 'Home Assistant reports it is ' + describeLight(state, attributes.brightness, intent.includeLevel) + '.';
     }
     const groupMembers = matches[0].statusMembers;
     if (groupMembers?.length) {
@@ -166,4 +237,13 @@ function describeShade(state, position) {
     return 'conflicting shade readings; position unconfirmed';
   }
   return 'it is ' + level;
+}
+
+function describeLight(state, brightness, includeLevel) {
+  if (state === 'off') return 'off';
+  if (state !== 'on') return 'in an unconfirmed state';
+  if (!includeLevel) return 'on';
+  if (!Number.isFinite(brightness) || brightness < 0 || brightness > 255) return 'on, but Home Assistant is not reporting a brightness level';
+  const pct = brightness === 255 ? 100 : Math.min(99, Math.round(brightness * 100 / 255));
+  return 'on at ' + pct + ' percent brightness';
 }

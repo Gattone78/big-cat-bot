@@ -1,7 +1,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand } from './device-status.js';
+import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand, parseLightCommand, runLightCommand } from './device-status.js';
 
 const entry = (entity_id, state, attributes = {}) => ({entity_id,state,attributes});
 const answer = (q, matches) => answerDeviceStatus(parseDeviceStatus(q, 'jasper,jaspar'), async () => matches);
@@ -171,6 +171,59 @@ test('mock HA confirms per-shade read and POSTs only to the exact open and close
     assert.deepEqual(requests.filter(x=>x[0]==='POST'),[
       ['POST','/api/services/cover/open_cover',{entity_id:group.entity_id}],
       ['POST','/api/services/cover/close_cover',{entity_id:group.entity_id}],
+    ]);
+  } finally {
+    for (const [k,v] of Object.entries(previous)) if(v===undefined) delete process.env[k]; else process.env[k]=v;
+    await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+test('explicit light commands parse without turning questions into actions', () => {
+  assert.deepEqual(parseLightCommand('Hey Jasper, turn on the island lights.', 'jasper'),{domain:'light',query:'island lights',action:'turn_on'});
+  assert.deepEqual(parseLightCommand('Hey, Jasper, turn the entryway light off.', 'jasper'),{domain:'light',query:'entryway light',action:'turn_off'});
+  assert.deepEqual(parseLightCommand('Set the island lights to 40 percent'),{domain:'light',query:'island lights',action:'set_brightness',value:40});
+  for(const phrase of ['Are the island lights on?', 'Are the island lights at full brightness?', 'Do not turn on the island lights', 'Turn on the lights and open the shades']) assert.equal(parseLightCommand(phrase),null,phrase);
+  assert.equal(parseDeviceStatus('Are the island lights at full brightness?').includeLevel,true);
+});
+
+test('island numbered family and exact entryway group use only authorized light services', async () => {
+  const {createServer}=await import('node:http');
+  const island=['light.kitchen_island_1','light.kitchen_island_2'];
+  const entryway='light.entryway', ceiling='light.entryway_ceiling';
+  const rows=[
+    entry(island[0],'off',{friendly_name:'Kitchen Island 1',brightness:255,supported_color_modes:['xy']}),
+    entry(island[1],'on',{friendly_name:'Kitchen Island 2',brightness:102,supported_color_modes:['xy']}),
+    entry(entryway,'off',{friendly_name:'Entryway',entity_id:[ceiling],supported_color_modes:['xy']}),
+    entry(ceiling,'off',{friendly_name:'Entryway Ceiling',supported_color_modes:['xy']}),
+  ];
+  const inventory=rows.map(s=>({entity_id:s.entity_id,name:s.attributes.friendly_name}));
+  const posts=[];
+  const server=createServer(async(req,res)=>{
+    let body='';
+    for await(const chunk of req) body+=chunk;
+    if(req.method==='POST') posts.push([req.url,JSON.parse(body)]);
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify(req.url==='/api/states'?rows:req.method==='POST'?[]:rows.find(s=>req.url.endsWith(s.entity_id))));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const previous={HA_URL:process.env.HA_URL,HA_TOKEN:process.env.HA_TOKEN};
+  try {
+    process.env.HA_URL='http://127.0.0.1:'+server.address().port;
+    process.env.HA_TOKEN='test-only';
+    const {readDeviceStatus,controlEntity}=await import('./ha.js?light-tests');
+    const read=i=>readDeviceStatus(i,inventory);
+    const gets=await answerDeviceStatus(parseDeviceStatus('Are the island lights at full brightness?'),read);
+    assert.match(gets,/Island 1 is off.*Island 2 is on at 40 percent brightness/);
+    assert.match(await runLightCommand(parseLightCommand('Turn on the island lights'),read,inventory,controlEntity),/accepted.*Island 1 and Kitchen Island 2/);
+    assert.match(await runLightCommand(parseLightCommand('Turn off the entryway light'),read,inventory,controlEntity),/accepted.*Entryway/);
+    assert.match(await runLightCommand(parseLightCommand('Set the island lights to 35 percent'),read,inventory,controlEntity),/accepted.*35 percent/);
+    assert.match(await runLightCommand(parseLightCommand('Set the island lights to 105 percent'),read,inventory,controlEntity),/between 0 and 100/);
+    assert.match(await runLightCommand(parseLightCommand('Turn off the island light'),read,inventory,controlEntity),/more than one/);
+    assert.match(await runLightCommand(parseLightCommand('Turn off the entryway light'),read,inventory.filter(e=>e.entity_id!==ceiling),controlEntity),/can't safely/);
+    assert.deepEqual(posts,[
+      ...island.map(entity_id=>['/api/services/light/turn_on',{entity_id}]),
+      ['/api/services/light/turn_off',{entity_id:entryway}],
+      ...island.map(entity_id=>['/api/services/light/turn_on',{entity_id,brightness_pct:35}]),
     ]);
   } finally {
     for (const [k,v] of Object.entries(previous)) if(v===undefined) delete process.env[k]; else process.env[k]=v;

@@ -10,7 +10,7 @@ import {
   listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers, readDeviceStatus, controlEntity,
 } from './ha.js';
 import { startMic, startCamera } from './media.js';
-import { parseDeviceStatus, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand } from './device-status.js';
+import { parseDeviceStatus, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand, parseLightCommand, runLightCommand } from './device-status.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
 import { personaPrompt } from './persona.js';
@@ -588,11 +588,14 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   const status = parseDeviceStatus(clean, WAKE_WORDS) ?? resolveStatusFollowup(clean, pending);
   let reply;
   const shadeCommand = parseShadeCommand(clean, WAKE_WORDS);
-  if (shadeCommand) {
-    reply = await runShadeCommand(shadeCommand, (intent) => readDeviceStatus(intent, entities, turn.ac.signal),
+  const lightCommand = parseLightCommand(clean, WAKE_WORDS);
+  const command = shadeCommand ?? lightCommand;
+  if (command) {
+    const run = shadeCommand ? runShadeCommand : runLightCommand;
+    reply = await run(command, (intent) => readDeviceStatus(intent, entities, turn.ac.signal),
       entities, (args, signal) => controlEntity(args, { signal }), turn.ac.signal);
     if (turn.ac.signal.aborted || !reply) return;
-    console.log('[ha-shade] handled direct shade command');
+    console.log(`[ha-${command.domain}] handled direct device command`);
     const speaker = createSpeaker(turn, timings);
     speaker.say(reply);
     await speaker.end();
