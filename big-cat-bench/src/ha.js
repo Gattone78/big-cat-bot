@@ -122,10 +122,11 @@ async function registryInfo() {
 }
 
 /** Every entity the bot may control, with room, friendly name and current state. */
-export async function listEntities() {
-  const [states, reg] = await Promise.all([ha('/api/states'), registryInfo()]);
+export async function listEntities({ includeUnavailable = false, signal } = {}) {
+  const deadline = AbortSignal.timeout(5000);
+  const [states, reg] = await Promise.all([ha('/api/states', 'GET', undefined, signal ? AbortSignal.any([signal, deadline]) : deadline), registryInfo()]);
   return states
-    .filter((s) => CONTROL_DOMAINS.includes(domainOf(s.entity_id)) && isUsable(s))
+    .filter((s) => CONTROL_DOMAINS.includes(domainOf(s.entity_id)) && (includeUnavailable || isUsable(s)))
     .filter((s) => !CONTROL_EXCLUDE.some((re) => re.test(s.entity_id)))
     .filter((s) => !reg?.get(s.entity_id)?.skip)
     .map((s) => {
@@ -200,7 +201,7 @@ const ACTIONS = {
 /** Act on one entity and return its state afterwards. */
 export async function controlEntity({ entity_id, action, value } = {}, { signal } = {}) {
   const domain = domainOf(entity_id);
-  if (!CONTROL_DOMAINS.includes(domain) || !/^[a-z_]+\.[a-z0-9_]+$/.test(entity_id)) {
+  if (!CONTROL_DOMAINS.includes(domain) || !/^[a-z_]+\.[a-z0-9_]+$/.test(entity_id) || CONTROL_EXCLUDE.some(re => re.test(entity_id))) {
     return { error: `Not allowed to control: ${entity_id}` };
   }
   const spec = Object.hasOwn(ACTIONS, action) ? ACTIONS[action] : null;
@@ -212,10 +213,18 @@ export async function controlEntity({ entity_id, action, value } = {}, { signal 
     return { error: `${action} needs a numeric value` };
   }
   const [service, data] = spec.call(domain, value);
-  await ha(`/api/services/${service}`, 'POST', { entity_id, ...data }, signal);
-  // HA applies the service async; a short wait makes the read-back accurate.
-  await new Promise((r) => setTimeout(r, 300));
-  return summarize(await ha(`/api/states/${entity_id}`, 'GET', undefined, signal));
+  const deadline = AbortSignal.timeout(5000);
+  const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  await ha(`/api/services/${service}`, 'POST', { entity_id, ...data }, budget);
+  const accepted = { accepted: true, entity_id, action };
+  // Service acceptance and physical state are different. Preserve the receipt
+  // even if the follow-up read fails; never issue the write twice.
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    return { ...accepted, ...summarize(await ha(`/api/states/${entity_id}`, 'GET', undefined, budget)) };
+  } catch {
+    return accepted;
+  }
 }
 
 /** Read a fresh light/cover snapshot; no service calls can happen here. */

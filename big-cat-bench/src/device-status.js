@@ -70,7 +70,7 @@ export async function runShadeCommand(intent, read, inventory, control, signal) 
     }
     if (signal?.aborted) return null;
     const result = await control({ entity_id: match.entity_id, action: intent.action }, signal);
-    if (!result || result.error) return "Home Assistant didn't confirm the " + verb + ' request for ' + label + '.';
+    if (result?.accepted !== true || result.error) return "Home Assistant didn't confirm the " + verb + ' request for ' + label + '.';
     return 'Home Assistant accepted the request to ' + verb + ' ' + label + '.';
   } catch {
     return "I couldn't confirm the " + verb + ' request with Home Assistant.';
@@ -81,7 +81,7 @@ const terms = (s) => s.toLowerCase().replace(/\bbackdoor\b/g, 'back door').split
   /^(?:lights|lamps|bulbs|shades|blinds|curtains|covers)$/.test(word) ? word.slice(0,-1) : word);
 const lightWords = (s) => terms(s).filter(w => !['light','lamp','bulb','the','of','a','in','at','my','our'].includes(w));
 
-export function parseLightCommand(utterance, wakeWords = '') {
+export function parseLightCommand(utterance, wakeWords = '', inventory = []) {
   const text = stripWakeWord(utterance, wakeWords).replace(/[.!?]+$/, '').replace(/\s+please$/i, '').trim()
     .replace(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?/i, '');
   const leading = /^(?:turn|switch) (on|off) (.+)$/i.exec(text);
@@ -89,7 +89,13 @@ export function parseLightCommand(utterance, wakeWords = '') {
   const level = /^(?:set|dim|brighten) (.+?) (?:to|at) (\d{1,3})\s*(?:percent|%)$/i.exec(text);
   const raw = leading?.[2] ?? trailing?.[1] ?? level?.[1];
   const query = raw?.replace(/^(?:the|my|our)\s+/i, '').trim();
-  if (!query || !(light.test(query) || /^light\.[a-z0-9_]+$/i.test(query))
+  const named = query && inventory.some(e => {
+    if (!e.entity_id.startsWith('light.')) return false;
+    const q = lightWords(query).join(' ');
+    const name = lightWords(e.name ?? e.entity_id.slice(6)).join(' ');
+    return q && (q === name || (/\s\d+$/.test(q) && name.endsWith(' ' + q)));
+  });
+  if (!query || !(named || light.test(query) || /^light\.[a-z0-9_]+$/i.test(query))
     || /[;?!,]|\b(?:and|or|then|if|when|unless|not|except)\b/i.test(query)) return null;
   const power = leading?.[1] ?? trailing?.[2];
   return { domain: 'light', query, action: level ? 'set_brightness' : 'turn_' + power.toLowerCase(),
@@ -120,28 +126,31 @@ export async function runLightCommand(intent, read, inventory, control, signal) 
       return 'I found more than one match: ' + matches.slice(0,3).map(label).join(', ') + '. Which light did you mean?';
     }
     const allowed = new Set(inventory.filter(e => e.entity_id.startsWith('light.')).map(e => e.entity_id));
-    if (matches.some(e => !allowed.has(e.entity_id) || !/^(?:on|off)$/.test(e.state) ||
+    if (matches.some(e => !allowed.has(e.entity_id) ||
       (Array.isArray(e.attributes?.entity_id) && e.attributes.entity_id.some(id => !allowed.has(id))))) {
       return "I can't safely control every matched light right now.";
     }
-    if (action === 'set_brightness' && matches.some(e => {
-      const modes = e.attributes?.supported_color_modes;
-      return !Array.isArray(modes) || !modes.some(m => ['brightness','color_temp','hs','xy','rgb','rgbw','rgbww','white'].includes(m));
-    })) {
-      return 'Home Assistant does not confirm brightness control for every matched light.';
-    }
-    const confirmed = [], unconfirmed = [];
+    const confirmed = [], unavailable = [], unconfirmed = [];
     for (const e of matches) {
       if (signal?.aborted) return null;
+      if (!/^(?:on|off)$/.test(e.state)) { unavailable.push(label(e)); continue; }
+      const modes = e.attributes?.supported_color_modes;
+      if (action === 'set_brightness' && (!Array.isArray(modes) ||
+        !modes.some(m => ['brightness','color_temp','hs','xy','rgb','rgbw','rgbww','white'].includes(m)))) {
+        unconfirmed.push(label(e)); continue;
+      }
       try {
         const args = {entity_id:e.entity_id,action,...(value !== undefined ? {value} : {})};
         const r = await control(args,signal);
-        (r && !r.error ? confirmed : unconfirmed).push(label(e));
+        (r?.accepted === true && !r.error ? confirmed : unconfirmed).push(label(e));
       } catch { unconfirmed.push(label(e)); }
     }
     const what = action === 'set_brightness' ? 'set brightness to ' + value + ' percent' : action.replace('_',' ');
-    return (confirmed.length ? 'Home Assistant accepted the request to ' + what + ' for ' + confirmed.join(' and ') + '.' : '')
-      + (unconfirmed.length ? (confirmed.length ? ' ' : '') + 'I could not confirm the request for ' + unconfirmed.join(' and ') + '.' : '');
+    return [
+      confirmed.length && 'Home Assistant accepted the request to ' + what + ' for ' + confirmed.join(' and ') + '.',
+      unavailable.length && 'Home Assistant reports these lights are unavailable: ' + unavailable.join(' and ') + '.',
+      unconfirmed.length && 'I could not confirm the request for ' + unconfirmed.join(' and ') + '.',
+    ].filter(Boolean).join(' ');
   } catch { return "I couldn't confirm the light request with Home Assistant."; }
 }
 

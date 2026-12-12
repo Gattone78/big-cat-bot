@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDeviceStatus, findDeviceMatches, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand, parseLightCommand, runLightCommand } from './device-status.js';
+import { deviceOperationRequest, deviceQuestion, deviceReceiptReply } from './ha-receipts.js';
 
 const entry = (entity_id, state, attributes = {}) => ({entity_id,state,attributes});
 const answer = (q, matches) => answerDeviceStatus(parseDeviceStatus(q, 'jasper,jaspar'), async () => matches);
@@ -124,7 +125,7 @@ test('named fireplace group command targets that group and never claims physical
   const all=[group,left,right];
   const inventory=all.map(s=>({entity_id:s.entity_id,name:s.attributes.friendly_name}));
   const calls=[];
-  const control=async args=>{calls.push(args);return {state:'closed',current_position:0};};
+  const control=async args=>{calls.push(args);return {accepted:true,state:'closed',current_position:0};};
   const intent=parseShadeCommand('Hey Jasper, open the fireplace shades','jasper');
   const read=async i=>findDeviceMatches(all,i,inventory);
   assert.equal(await runShadeCommand(intent,read,inventory,control),'Home Assistant accepted the request to open Fireplace Shades.');
@@ -225,6 +226,77 @@ test('island numbered family and exact entryway group use only authorized light 
       ['/api/services/light/turn_off',{entity_id:entryway}],
       ...island.map(entity_id=>['/api/services/light/turn_on',{entity_id,brightness_pct:35}]),
     ]);
+  } finally {
+    for (const [k,v] of Object.entries(previous)) if(v===undefined) delete process.env[k]; else process.env[k]=v;
+    await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+test('recovered island light works while the other stays unavailable', async () => {
+  const inventory=[{entity_id:'light.kitchen_island_1',name:'Kitchen Island 1'}, {entity_id:'light.kitchen_island_2',name:'Kitchen Island 2'}];
+  const states=inventory.map((e,i)=>entry(e.entity_id,i===1?'unavailable':'off',{friendly_name:e.name}));
+  const read=async i=>findDeviceMatches(states,i,inventory);
+  const submitted=[];
+  const act=async args=>{submitted.push(args.entity_id);return {accepted:true};};
+  assert.match(await runLightCommand(parseLightCommand('Hey Jasper, turn on the island lights','jasper'),read,inventory,act),
+    /accepted.*Kitchen Island 1.*unavailable: Kitchen Island 2/);
+  assert.deepEqual(submitted,['light.kitchen_island_1']);
+  const alias=parseLightCommand('Hey Jasper, turn on Island 1.','jasper',inventory);
+  assert.equal(alias.query,'Island 1');
+  assert.equal((await read(alias))[0].entity_id,'light.kitchen_island_1');
+  assert.match(await runLightCommand(alias,read,inventory,async()=>({state:'on'})),/could not confirm/);
+});
+
+test('unverified model claims never become household command receipts', () => {
+ const acceptance=(entity_id,action,result)=>({kind:'control_entity',args:{entity_id,action},result});
+ const inventory=[{entity_id:'climate.hall',name:'Hall Thermostat'},{entity_id:'fan.office',name:'Office Fan'}];
+ for(const [text,draft] of [
+  ['Hey, Jasper, set the thermostat to 71', 'Already set it to 71.'],
+  ['Turn on the office fan', 'The fan is on.'],
+  ['Turn on Island 1', 'Island 1 is on.'],
+  ['Switch it off', 'Done.'],
+ ]) {
+  assert.equal(deviceOperationRequest(text,inventory),true);
+  assert.match(deviceReceiptReply({text,draft,inventory}),/didn't send/);
+ }
+ const result=deviceReceiptReply({
+  text:'Turn on the fan',draft:'The fan is now running; thermostat set.',
+  inventory,receipts:[
+    acceptance('fan.office','turn_on',{accepted:true,name:'Office Fan',state:'off'}),
+    acceptance('climate.hall','set_temperature',{error:'timed out'}),
+  ],
+ });
+ assert.match(result,/accepted the request to turn on Office Fan/);
+ assert.match(result,/could not confirm.*Hall Thermostat/);
+ assert.doesNotMatch(result,/now running|thermostat set/i);
+ assert.equal(deviceOperationRequest('Did you turn on the office fan?',inventory),false);
+ assert.equal(deviceQuestion('What is the thermostat set to?',inventory),true);
+ assert.match(deviceReceiptReply({text:'Is the fan on?',draft:'The office fan is on.',inventory}),/couldn't verify/);
+ const status=deviceReceiptReply({text:'What is the thermostat set to?',draft:'Ninety.',inventory,
+  receipts:[{kind:'get_state',result:{matches:[{entity_id:'climate.hall',name:'Hall Thermostat',state:'heat',temperature:71}]}}]});
+ assert.match(status,/heat, set point 71/);
+ assert.equal(deviceReceiptReply({text:'Tell me a joke',draft:'A joke.',inventory}),'A joke.');
+ assert.equal(deviceReceiptReply({draft:'I turned off the fan.',inventory,autonomous:true}),'SKIP');
+});
+
+test('HA acceptance survives a failed readback, but a failed write cannot be called accepted', async () => {
+  const {createServer}=await import('node:http');
+  const requests=[];
+  const server=createServer((req,res)=>{
+    requests.push([req.method,req.url]);
+    res.setHeader('Content-Type','application/json');
+    if(req.url==='/api/services/fan/turn_on'){res.end('[]');return;}
+    res.statusCode=503;res.end('{}');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const previous={HA_URL:process.env.HA_URL,HA_TOKEN:process.env.HA_TOKEN};
+  try {
+    process.env.HA_URL='http://127.0.0.1:'+server.address().port;
+    process.env.HA_TOKEN='test-only';
+    const {controlEntity}=await import('./ha.js?receipt-tests');
+    assert.deepEqual(await controlEntity({entity_id:'fan.office',action:'turn_on'}),{entity_id:'fan.office',action:'turn_on',accepted:true});
+    await assert.rejects(controlEntity({entity_id:'fan.office',action:'turn_off'}));
+    assert.deepEqual(requests,[['POST','/api/services/fan/turn_on'],['GET','/api/states/fan.office'],['POST','/api/services/fan/turn_off']]);
   } finally {
     for (const [k,v] of Object.entries(previous)) if(v===undefined) delete process.env[k]; else process.env[k]=v;
     await new Promise(resolve=>server.close(resolve));
