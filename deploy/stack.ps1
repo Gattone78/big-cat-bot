@@ -35,7 +35,9 @@ switch ($Command) {
         ssh gpu "$compose restart $Service"
     }
     'logs' {
-        ssh gpu "$compose logs --tail 40 $Service"
+        # tts writes its console to a file (see compose.yaml), not the log pipe
+        if ($Service -eq 'tts') { ssh gpu "$compose exec tts tail -n 40 /app/logs/console.log" }
+        else { ssh gpu "$compose logs --tail 40 $Service" }
     }
     'status' {
         ssh gpu "$compose ps 2>/dev/null; echo; nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader; nvidia-smi --query-compute-apps=used_memory --format=csv,noheader"

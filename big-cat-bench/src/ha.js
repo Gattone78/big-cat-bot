@@ -4,6 +4,7 @@
 import 'dotenv/config';
 import { Type } from '@google/genai';
 import WebSocket from 'ws';
+import { findDeviceMatches } from './device-status.js';
 
 const HA_URL = (process.env.HA_URL ?? '').replace(/\/$/, '');
 const HA_TOKEN = process.env.HA_TOKEN;
@@ -32,9 +33,10 @@ const CONTROL_EXCLUDE = globs(process.env.HA_CONTROL_EXCLUDE);
 const INCLUDE_SETTINGS = process.env.HA_CONTROL_SETTINGS === 'on';
 const WS_URL = `${HA_URL.replace(/^http/, 'ws')}/api/websocket`;
 
-async function ha(path, method = 'GET', body) {
+async function ha(path, method = 'GET', body, signal) {
   const res = await fetch(`${HA_URL}${path}`, {
     method,
+    signal,
     headers: {
       Authorization: `Bearer ${HA_TOKEN}`,
       'Content-Type': 'application/json',
@@ -62,7 +64,9 @@ function summarize(s) {
     'media_title', 'media_artist', 'current_position']) {
     if (a[k] !== undefined && a[k] !== null) out[k] = a[k];
   }
-  if (typeof a.brightness === 'number') out.brightness_pct = Math.round((a.brightness / 255) * 100);
+  if (domainOf(s.entity_id) === 'light' && s.state === 'on' && Number.isFinite(a.brightness) && a.brightness >= 0 && a.brightness <= 255) {
+    out.brightness_pct = a.brightness === 255 ? 100 : Math.min(99, Math.round((a.brightness / 255) * 100));
+  }
   return out;
 }
 
@@ -118,10 +122,11 @@ async function registryInfo() {
 }
 
 /** Every entity the bot may control, with room, friendly name and current state. */
-export async function listEntities() {
-  const [states, reg] = await Promise.all([ha('/api/states'), registryInfo()]);
+export async function listEntities({ includeUnavailable = false, signal } = {}) {
+  const deadline = AbortSignal.timeout(5000);
+  const [states, reg] = await Promise.all([ha('/api/states', 'GET', undefined, signal ? AbortSignal.any([signal, deadline]) : deadline), registryInfo()]);
   return states
-    .filter((s) => CONTROL_DOMAINS.includes(domainOf(s.entity_id)) && isUsable(s))
+    .filter((s) => CONTROL_DOMAINS.includes(domainOf(s.entity_id)) && (includeUnavailable || isUsable(s)))
     .filter((s) => !CONTROL_EXCLUDE.some((re) => re.test(s.entity_id)))
     .filter((s) => !reg?.get(s.entity_id)?.skip)
     .map((s) => {
@@ -143,12 +148,13 @@ export function haPrompt(entities) {
     'To control something in the house, call control_entity with the exact ' +
     'entity_id from the list below; if the request is ambiguous, ask which one. ' +
     'To answer a question about the house (a temperature, whether something is ' +
-    'on, the weather, what is playing), call get_state — the states listed below ' +
-    'are from startup and may be stale. Never claim you changed something unless ' +
+    'on, the weather, what is playing), call get_state on this turn. ' +
+    'If the result is missing, unavailable, or ambiguous, say so instead of guessing. ' +
+    'For covers, 0 percent is closed and 100 percent is open. Never claim you changed something unless ' +
     'the tool result confirms it. ' +
-    'Devices you can control (entity_id | name | state at startup):\n' +
+    'Devices you can control (entity_id | name; not live state):\n' +
     (entities.length
-      ? entities.map((e) => `- ${e.entity_id} | ${e.name} | ${e.state}`).join('\n')
+      ? entities.map((e) => `- ${e.entity_id} | ${e.name}`).join('\n')
       : '(none found)')
   );
 }
@@ -193,9 +199,9 @@ const ACTIONS = {
 };
 
 /** Act on one entity and return its state afterwards. */
-export async function controlEntity({ entity_id, action, value } = {}) {
+export async function controlEntity({ entity_id, action, value } = {}, { signal } = {}) {
   const domain = domainOf(entity_id);
-  if (!CONTROL_DOMAINS.includes(domain) || !/^[a-z_]+\.[a-z0-9_]+$/.test(entity_id)) {
+  if (!CONTROL_DOMAINS.includes(domain) || !/^[a-z_]+\.[a-z0-9_]+$/.test(entity_id) || CONTROL_EXCLUDE.some(re => re.test(entity_id))) {
     return { error: `Not allowed to control: ${entity_id}` };
   }
   const spec = Object.hasOwn(ACTIONS, action) ? ACTIONS[action] : null;
@@ -207,10 +213,40 @@ export async function controlEntity({ entity_id, action, value } = {}) {
     return { error: `${action} needs a numeric value` };
   }
   const [service, data] = spec.call(domain, value);
-  await ha(`/api/services/${service}`, 'POST', { entity_id, ...data });
-  // HA applies the service async; a short wait makes the read-back accurate.
-  await new Promise((r) => setTimeout(r, 300));
-  return summarize(await ha(`/api/states/${entity_id}`));
+  const deadline = AbortSignal.timeout(5000);
+  const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  await ha(`/api/services/${service}`, 'POST', { entity_id, ...data }, budget);
+  const accepted = { accepted: true, entity_id, action };
+  // Service acceptance and physical state are different. Preserve the receipt
+  // even if the follow-up read fails; never issue the write twice.
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    return { ...accepted, ...summarize(await ha(`/api/states/${entity_id}`, 'GET', undefined, budget)) };
+  } catch {
+    return accepted;
+  }
+}
+
+/** Read a fresh light/cover snapshot; no service calls can happen here. */
+export async function readDeviceStatus(intent, entities, signal) {
+  const deadline = AbortSignal.timeout(5000);
+  const states = await ha('/api/states', 'GET', undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
+  const matches = findDeviceMatches(states, intent, entities);
+  if (intent.domain !== 'cover' || matches.length !== 1) return matches;
+  const match = matches[0];
+  const group = match.attributes?.entity_id;
+  if (!Array.isArray(group) || group.length < 2 || !group.every(id => /^cover\.[a-z0-9_]+$/.test(id))) return matches;
+  const byId = new Map(states.map(s => [s.entity_id, s]));
+  const names = new Map(entities.map(e => [e.entity_id, e.name]));
+  const statusMembers = group.map((id) => {
+    const s = byId.get(id);
+    return {
+      label: names.get(id) ?? s?.attributes?.friendly_name ?? id,
+      state: s?.state ?? 'unavailable',
+      position: s?.attributes?.current_position,
+    };
+  });
+  return [{ ...match, statusMembers }];
 }
 
 /** Look up current state by exact entity_id or by words in the name. */

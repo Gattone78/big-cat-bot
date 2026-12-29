@@ -7,9 +7,11 @@
 //   npm run local
 import 'dotenv/config';
 import {
-  listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers,
+  listEntities, haPrompt, eventPrompt, watchEvents, toolDeclarationsOpenAI, toolHandlers, readDeviceStatus, controlEntity,
 } from './ha.js';
 import { startMic, startCamera } from './media.js';
+import { parseDeviceStatus, answerDeviceStatus, resolveStatusFollowup, parseShadeCommand, runShadeCommand, parseLightCommand, runLightCommand } from './device-status.js';
+import { deviceOperationRequest, deviceReceiptReply } from './ha-receipts.js';
 import { startFaceServer, pcmLevel } from './face-server.js';
 import { createVad } from './vad.js';
 import { personaPrompt } from './persona.js';
@@ -172,7 +174,7 @@ console.log(`[search] web_search ${searchBackend ? `on (${searchBackend})` : 'of
 
 // ---- system prompt (persona.md, then the same rules as index.js plus TTS) ----
 
-const entities = await listEntities();
+const entities = await listEntities({ includeUnavailable:true });
 console.log(`[ha] ${entities.length} controllable entities known`);
 
 // Everything but the memory notes, which can change mid-run.
@@ -240,6 +242,7 @@ const BASE_PROMPT =
 
 // ---- state -------------------------------------------------------------------
 
+let pendingDeviceStatus = null;
 const history = [];      // rolling [{role:'user'|'assistant', content}] pairs
 let latestJpeg = null;   // most recent webcam frame
 let latestJpegAt = 0;
@@ -544,6 +547,7 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   if (heardWake && isDismissal(clean, WAKE_WORDS) && (!passive || heardWake(clean))) {
     console.log(`[sleep] ${clean}`);
     awakeUntil = 0;
+    pendingDeviceStatus = null;
     if (!turn) return;         // was asleep anyway
     face.caption('user', clean);
     return finishTurn(turn);
@@ -580,7 +584,44 @@ async function onSpeechEnd(audioF32, { vadMs }) {
   const jpeg = freshFrame();
   if (jpeg) userContent.push(imagePart(jpeg));
 
-  const reply = await respond(turn, userContent, timings, true);
+  const pending = pendingDeviceStatus;
+  pendingDeviceStatus = null;
+  const status = parseDeviceStatus(clean, WAKE_WORDS) ?? resolveStatusFollowup(clean, pending);
+  let reply;
+  const shadeCommand = parseShadeCommand(clean, WAKE_WORDS);
+  const lightCommand = parseLightCommand(clean, WAKE_WORDS, entities);
+  const command = shadeCommand ?? lightCommand;
+  if (command) {
+    const run = shadeCommand ? runShadeCommand : runLightCommand;
+    try {
+      const liveInventory = await listEntities({ includeUnavailable: true, signal: turn.ac.signal });
+      reply = await run(command, (intent) => readDeviceStatus(intent, liveInventory, turn.ac.signal),
+        liveInventory, (args, signal) => controlEntity(args, { signal }), turn.ac.signal);
+    } catch {
+      reply = "I couldn't verify the current device inventory, so I didn't send a command.";
+    }
+    if (turn.ac.signal.aborted || !reply) return;
+    console.log(`[ha-${command.domain}] handled direct device command`);
+    const speaker = createSpeaker(turn, timings);
+    speaker.say(reply);
+    await speaker.end();
+  } else if (status) {
+    let matches = [];
+    reply = await answerDeviceStatus(status, async (intent) => {
+      matches = await readDeviceStatus(intent, entities, turn.ac.signal);
+      return matches;
+    });
+    if (turn.ac.signal.aborted) return;
+    console.log('[ha-status] answered with live lookup or explicit unknown');
+    const speaker = createSpeaker(turn, timings);
+    speaker.say(reply);
+    await speaker.end();
+    if (!turn.ac.signal.aborted && matches.length > 1) {
+      pendingDeviceStatus = { intent: status, matches, expiresAt: Math.max(Date.now(), audioActiveUntil) + 30000 };
+    }
+  } else {
+    reply = await respond(turn, userContent, timings, true, true, clean);
+  }
   if (turn.ac.signal.aborted) return; // barge-in already reset the face
 
   if (reply) {
@@ -610,7 +651,7 @@ function remember(userText, reply) {
  * answers with SKIP is never spoken; speak=false never speaks it at all (the
  * bot only talks when addressed) and the caller keeps the reply as a note.
  */
-async function respond(turn, userContent, timings, live, speak = true) {
+async function respond(turn, userContent, timings, live, speak = true, utterance = '') {
   const messages = [
     // The clock goes last in the system prompt, not into the user's message:
     // as a bracketed line there, the model sometimes read it back as its reply.
@@ -622,39 +663,60 @@ async function respond(turn, userContent, timings, live, speak = true) {
   const splitter = new SentenceSplitter({ eagerFirst: true });
   const speaker = createSpeaker(turn, timings);
   let fullReply = '';
-  const strip = bracketStripper();   // never speak (or keep) a parroted [system line]
-  const onToken = (raw) => {
-    const tok = strip(raw);
-    if (!tok) return;
-    fullReply += tok;
-    if (live) for (const s of splitter.push(tok)) speaker.say(s);
-  };
-
+  const receipts = [];
+  let controlInventory;
+  const allowedBySpeech = !live || deviceOperationRequest(utterance, entities);
   try {
     for (let hop = 0; hop < MAX_TOOL_HOPS; hop++) {
-      const r = await chatOnce(messages, turn, onToken, timings);
-      if (!r.toolCalls.length) break;
-      turn.acted = true;
+      const r = await chatOnce(messages, turn, () => {}, timings);
+      if (!r.toolCalls.length) {
+        fullReply = bracketStripper()(r.content || '');
+        break;
+      }
       if (speak) face.state('thinking');
       messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.toolCalls });
       for (const tc of r.toolCalls) {
+        if (turn.ac.signal.aborted) break;
+        const kind = tc.function.name;
+        let args = {};
         let out;
         try {
-          const args = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
-          const handler = localToolHandlers[tc.function.name];
-          out = handler ? await handler(args) : { error: `unknown tool ${tc.function.name}` };
-        } catch (err) {
-          out = { error: String(err.message ?? err) };
+          args = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+          if (kind === 'control_entity') {
+            if (!allowedBySpeech) out = { error: 'Need a clear, addressed device command.' };
+            else {
+              controlInventory ??= await listEntities({ includeUnavailable: true, signal: turn.ac.signal });
+              const target = controlInventory.find(e => e.entity_id === args.entity_id);
+              if (!target || /^(?:unavailable|unknown)$/.test(target.state)) out = { error: 'Device unavailable or not in the allowed inventory.' };
+              else if (!turn.ac.signal.aborted) out = await controlEntity(args, { signal: turn.ac.signal });
+            }
+            if (out?.accepted === true) turn.acted = true;
+          } else {
+            const handler = localToolHandlers[kind];
+            out = handler ? await handler(args) : { error: `unknown tool ${kind}` };
+          }
+        } catch {
+          out = { error: 'Tool did not return a confirmed result.' };
         }
-        console.log(`[tool] ${tc.function.name}(${tc.function.arguments}) ->`, out);
-        messages.push({ role: 'tool', tool_call_id: tc.id || tc.function.name, content: JSON.stringify(out) });
+        out ??= { error: 'Tool was interrupted.' };
+        if (kind === 'control_entity' || kind === 'get_state') receipts.push({ kind, args: args ?? {}, result: out });
+        if (kind === 'control_entity') console.log('[ha-control]', args?.entity_id, args?.action, out.accepted === true ? 'accepted' : 'unconfirmed');
+        messages.push({ role: 'tool', tool_call_id: tc.id || kind, content: JSON.stringify(out) });
       }
+      // A control round has a concrete receipt already. Do not let later
+      // model rounds repeat the write or replace its spoken confirmation.
+      if (receipts.some(r => r.kind === 'control_entity') || turn.ac.signal.aborted) break;
     }
-    if (!live && speak && !isSkip(fullReply)) for (const s of splitter.push(fullReply)) speaker.say(s);
-    const rest = splitter.flush();
-    if (rest) speaker.say(rest);
   } catch (e) {
     if (!turn.ac.signal.aborted) console.error('[llm]', e.message);
+  }
+  fullReply = deviceReceiptReply({
+    text: utterance, draft: fullReply, receipts, inventory: controlInventory ?? entities, autonomous: !live,
+  });
+  if (speak && !turn.ac.signal.aborted && !isSkip(fullReply)) {
+    for (const sentence of splitter.push(fullReply)) speaker.say(sentence);
+    const rest = splitter.flush();
+    if (rest) speaker.say(rest);
   }
   await speaker.end();
   return fullReply.trim();

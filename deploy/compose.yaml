@@ -89,21 +89,34 @@ services:
       context: .
       dockerfile: tts.Dockerfile
     image: big-cat/chatterbox-tts:cu128
+    # Console output goes to a file, not the container's stdout pipe. Chatterbox
+    # print()s in the middle of synthesis; when the runtime's log pipe breaks
+    # (it has, twice) that print raises BrokenPipeError and every /tts request
+    # returns 500 while the container still looks healthy. A file cannot break.
+    # Consequence: `nerdctl logs` is empty for this service — read
+    # /app/logs/console.log instead (`stack.ps1 logs tts` does).
+    command: ["sh", "-c", "exec python3 server.py >>/app/logs/console.log 2>&1"]
     ports:
       - "8002:8004"
     environment:
       - HF_TOKEN=${HF_TOKEN}
       - TTS_BF16=on   # ~40% faster synthesis on bf16-capable GPUs (Blackwell is)
+      - TQDM_DISABLE=1   # Avoid broken progress streams interrupting synthesis
     volumes:
       - ./voices:/app/reference_audio   # your reference clips for voice cloning
       - tts-hf-cache:/app/hf_cache      # model weights (survive restarts)
       - tts-model-cache:/app/model_cache
+      - tts-logs:/app/logs              # console.log + tts_server.log
+      - ./tts-healthcheck.py:/healthcheck.py:ro
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/api/model-info', timeout=5)\""]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      # Synthesizes one word for real (see tts-healthcheck.py): /api/model-info
+      # kept answering 200 while every synthesis failed, so "healthy" meant
+      # nothing. ~1 s of GPU, hence the long interval.
+      test: ["CMD-SHELL", "python3 /healthcheck.py"]
+      interval: 5m
+      timeout: 30s
+      retries: 2
       start_period: 10m   # first start downloads the Chatterbox models
     deploy:
       resources:
@@ -141,3 +154,4 @@ volumes:
   stt-hf-cache:
   tts-hf-cache:
   tts-model-cache:
+  tts-logs:
